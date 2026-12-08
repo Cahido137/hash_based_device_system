@@ -1,0 +1,116 @@
+import csv
+import os
+from collections.abc import Iterable, Iterator
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from .model import Device, Status
+from .table import HashTable, Trace
+
+FIELDS = ("id", "name", "region", "device_type", "status")
+INDEX_FIELDS = ("name", "region", "device_type")
+
+
+def read_devices(path: Path) -> Iterator[Device]:
+    """读取带表头的 UTF-8 CSV，保留带引号的逗号和换行。
+
+    Args:
+        path: 输入 CSV 路径，允许 UTF-8 BOM。
+
+    Yields:
+        校验过的设备记录。
+
+    Raises:
+        ValueError: 表头、字段或编号不合法。
+    """
+    with path.open(encoding="utf-8-sig", newline="") as source:
+        reader = csv.DictReader(source, strict=True)
+        if sorted(reader.fieldnames or []) != sorted(FIELDS):
+            raise ValueError("CSV 表头应包含 " + ",".join(FIELDS))
+        try:
+            for row in reader:
+                if None in row or any(value is None for value in row.values()):
+                    raise ValueError("字段数量不匹配")
+                yield Device(int(row["id"]), row["name"], row["region"],
+                             row["device_type"], Status(row["status"]))
+        except (ValueError, csv.Error) as error:
+            raise ValueError(f"CSV 第 {reader.line_num} 行: {error}") from error
+
+
+class DeviceService:
+    def __init__(self, table: HashTable):
+        self.table = table
+        self.index = {field: {} for field in INDEX_FIELDS}
+        for _, device in table.entries():
+            self._index_add(device)
+
+    def _index_add(self, device: Device) -> None:
+        for field, groups in self.index.items():
+            groups.setdefault(getattr(device, field), set()).add(device.id)
+
+    def _index_remove(self, device: Device) -> None:
+        for field, groups in self.index.items():
+            value = getattr(device, field)
+            groups[value].remove(device.id)
+            if not groups[value]:
+                del groups[value]
+
+    def add(self, device: Device, trace: Trace | None = None) -> None:
+        self.table.insert(device, trace)
+        self._index_add(device)
+
+    def update(self, device: Device, trace: Trace | None = None) -> None:
+        previous = self.table.update(device, trace)
+        self._index_remove(previous)
+        self._index_add(device)
+
+    def delete(self, key: int, trace: Trace | None = None) -> Device:
+        device = self.table.delete(key, trace)
+        self._index_remove(device)
+        return device
+
+    def find(self, key: int, trace: Trace | None = None) -> Device | None:
+        return self.table.find(key, trace)
+
+    def search(self, **criteria: str) -> list[Device]:
+        """取各属性倒排索引的交集。
+
+        Args:
+            **criteria: 名称、类型、区域上的精确匹配条件。
+
+        Returns:
+            按设备编号升序排列的匹配记录。
+
+        Raises:
+            ValueError: 条件名称不属于可检索属性。
+        """
+        if not criteria:
+            return sorted((item for _, item in self.table.entries()), key=lambda item: item.id)
+        if criteria.keys() - self.index.keys():
+            raise ValueError("可检索属性: " + ", ".join(INDEX_FIELDS))
+        groups = sorted((self.index[k].get(v, set()) for k, v in criteria.items()), key=len)
+        ids = groups[0].intersection(*groups[1:])
+        return [self.table.find(key) for key in sorted(ids)]
+
+    def rebuild(self, target: HashTable, additions: Iterable[Device] = ()) -> int:
+        """在独立表中迁移现有记录并验证整批新增设备。
+
+        Args:
+            target: 新配置的空表。
+            additions: 要追加的设备，支持惰性 CSV 迭代。
+
+        Returns:
+            新增设备数。全部成功后才替换当前表和索引。
+        """
+        if target.size or target is self.table:
+            raise ValueError("需要独立的空表")
+        candidate = DeviceService(target)
+        for _, device in self.table.entries():
+            candidate.add(device)
+        count = 0
+        for device in additions:
+            candidate.add(device)
+            count += 1
+        self.table, self.index = candidate.table, candidate.index
+        return count
+
