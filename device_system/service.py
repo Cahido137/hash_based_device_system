@@ -114,3 +114,50 @@ class DeviceService:
         self.table, self.index = candidate.table, candidate.index
         return count
 
+    def import_csv(self, path: Path) -> int:
+        """批量追加设备，失败时保留原表及索引。
+
+        Args:
+            path: 带表头的 CSV 文件。
+
+        Returns:
+            成功导入的设备数量。
+        """
+        return self.rebuild(self.table.empty_copy(), read_devices(path))
+
+    def load(self, path: Path) -> int:
+        """使用文件内容完整替换当前数据集。
+
+        Args:
+            path: 先前保存的 CSV 路径。
+
+        Returns:
+            恢复的设备数量。
+        """
+        candidate = DeviceService(self.table.empty_copy())
+        for device in read_devices(path):
+            candidate.add(device)
+        self.table, self.index = candidate.table, candidate.index
+        return self.table.size
+
+    def save(self, path: Path) -> None:
+        """写入同目录临时文件，写完后原子替换目标 CSV。
+
+        Args:
+            path: 设备记录的保存路径。
+        """
+        temporary = None
+        try:
+            with NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=path.parent,
+                                    prefix=".device-", delete=False) as target:
+                temporary = Path(target.name)
+                writer = csv.writer(target)
+                writer.writerow(FIELDS)
+                for _, item in self.table.entries():
+                    writer.writerow((item.id, item.name, item.region, item.device_type, item.status.value))
+                target.flush()
+                os.fsync(target.fileno())
+            temporary.replace(path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
