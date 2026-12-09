@@ -1,0 +1,11 @@
+id,name,region,device_type,status
+101,温湿度传感器-A1,东区,环境监测,online
+102,智能电表-B2,南区,电表,online
+103,门禁读卡器-C3,西区,安防,offline
+104,烟雾报警器-D4,北区,安防,online
+105,水质监测探头-E5,东区,环境监测,unknown
+106,路灯控制器-F6,南区,照明,error
+107,"摄像头,大厅入口",中区,安防,online
+108,空调网关-H8,西区,暖通,offline
+109,停车地磁-I9,北区,交通,online
+110,电梯物联网盒-J10,中区,楼宇,online

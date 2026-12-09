@@ -1,0 +1,3 @@
+id,name,region,device_type,status
+101,温湿度传感器-A1,东区,环境监测,online
+201,新增压力传感器-K11,东区,环境监测,online
