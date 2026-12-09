@@ -92,7 +92,8 @@ def test_csv_roundtrip(controller: DualHashController, tmp_path: Path):
     imported = DualHashController(capacity=10)
     imported.insert(1)
     added = imported.import_csv(path)
-    assert added == 2
+    assert added.count == 2
+    assert added.warnings == []
     assert [d.id for d in imported.list_devices()] == [1, 101, 202]
 
 
@@ -100,9 +101,25 @@ def test_import_rollback_on_duplicate(controller: DualHashController, tmp_path: 
     controller.insert(101)
     path = tmp_path / "dup.csv"
     path.write_text("id,name,region,device_type,status\n101,X,北,温,online\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="重复"):
+    with pytest.raises(ValueError, match="冲突"):
         controller.import_csv(path)
     assert [d.id for d in controller.list_devices()] == [101]
+
+
+def test_import_identical_duplicate_warns(controller: DualHashController, tmp_path: Path):
+    device = controller.insert(101, name="A", region="北", device_type="温", status="online")
+    path = tmp_path / "same.csv"
+    path.write_text(
+        "id,name,region,device_type,status\n"
+        f"101,{device.name},{device.region},{device.device_type},{device.status.value}\n"
+        "202,B,南,门锁,offline\n",
+        encoding="utf-8",
+    )
+    result = controller.import_csv(path)
+    assert result.count == 1
+    assert len(result.warnings) == 1
+    assert "id=101" in result.warnings[0]
+    assert [d.id for d in controller.list_devices()] == [101, 202]
 
 
 def test_search_criteria(controller: DualHashController):
