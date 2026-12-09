@@ -182,7 +182,7 @@ class HashBuildView(ttk.Frame):
 
 
 class StrategyCard(ttk.Frame):
-    """单侧策略可视化卡片（框架占位，下一提交补齐绘制）。"""
+    """单侧策略可视化卡片。"""
 
     def __init__(self, master, title: str, chain_mode: bool):
         super().__init__(master, style="Card.TFrame", padding=12)
@@ -204,7 +204,52 @@ class StrategyCard(ttk.Frame):
 
     def render(self, snapshot) -> None:
         self.canvas.delete("all")
-        self.footer.configure(text="查找次数：—")
+        width = max(self.canvas.winfo_width(), 320)
+        header_y = 18
+        self.canvas.create_text(12, header_y, text="地址", anchor="w", fill=COLOR_MUTED, font=("PingFang SC", 10))
+        right_title = "元素链表 (设备编号)" if self.chain_mode else "设备编号"
+        self.canvas.create_text(70, header_y, text=right_title, anchor="w", fill=COLOR_MUTED, font=("PingFang SC", 10))
+        y = 40
+        max_rows = min(len(snapshot.buckets), 8)
+        for index, bucket in enumerate(snapshot.buckets[:max_rows]):
+            self.canvas.create_text(24, y + 12, text=str(bucket.address), fill=COLOR_TEXT, font=("Helvetica", 11))
+            x = 70
+            if not bucket.device_ids and (not bucket.states or bucket.states == ["empty"]):
+                self.canvas.create_text(x, y + 12, text="—", anchor="w", fill=COLOR_MUTED)
+            elif bucket.states == ["deleted"]:
+                self._chip(x, y, "删除标记", "deleted")
+            else:
+                for offset, device_id in enumerate(bucket.device_ids):
+                    state = bucket.states[offset] if offset < len(bucket.states) else "normal"
+                    chip_w = self._chip(x, y, str(device_id), state)
+                    x += chip_w + 8
+                    if self.chain_mode and offset < len(bucket.device_ids) - 1:
+                        self.canvas.create_text(x, y + 12, text="→", fill=COLOR_MUTED, font=("Helvetica", 12))
+                        x += 16
+            y += 36
+        if len(snapshot.buckets) > max_rows:
+            self.canvas.create_text(24, y + 8, text="…", fill=COLOR_MUTED)
+        if snapshot.search_count is None:
+            self.footer.configure(text="查找次数：—")
+        else:
+            self.footer.configure(text=f"查找次数：{snapshot.search_count}")
+
+    def _chip(self, x: int, y: int, text: str, state: str) -> int:
+        pad_x = 10
+        text_w = 8 * max(len(text), 2)
+        w = text_w + pad_x * 2
+        h = 26
+        if state == "hit":
+            fill, outline, fg = "#E8F5E9", COLOR_GREEN, COLOR_GREEN
+        elif state == "visited":
+            fill, outline, fg = "#FFF3E0", COLOR_ORANGE, COLOR_ORANGE
+        elif state == "deleted":
+            fill, outline, fg = "#ECEFF1", COLOR_MUTED, COLOR_MUTED
+        else:
+            fill, outline, fg = "#FFFFFF", COLOR_BORDER, COLOR_TEXT
+        self.canvas.create_rectangle(x, y, x + w, y + h, fill=fill, outline=outline, width=2)
+        self.canvas.create_text(x + w / 2, y + h / 2, text=text, fill=fg, font=("Helvetica", 11, "bold"))
+        return w
 
 
 class DeviceManageView(ttk.Frame):
