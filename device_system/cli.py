@@ -156,11 +156,21 @@ def main(argv: list[str] | None = None) -> int:
         正常退出返回 0，非交互脚本出现错误时返回 1。
     """
     parser = argparse.ArgumentParser(description="物联网设备散列表检索终端")
+    parser.add_argument("--gui", action="store_true", help="启动图形界面（也可用 python -m device_system.gui）")
     parser.add_argument("--strategy", choices=STRATEGIES, default="chain")
     parser.add_argument("--hash", choices=HASH_FUNCTIONS, default="remainder")
     parser.add_argument("--capacity", type=int, default=16)
     parser.add_argument("--grow-at", type=float)
     options = parser.parse_args(argv)
+    if options.gui:
+        from .gui import main as gui_main
+        gui_argv = []
+        # 图形界面默认并排对比 zipper+linear，仅透传容量/散列/扩容
+        gui_argv.extend(["--capacity", str(options.capacity)])
+        gui_argv.extend(["--hash", options.hash])
+        if options.grow_at is not None:
+            gui_argv.extend(["--grow-at", str(options.grow_at)])
+        return gui_main(gui_argv)
     try:
         table = make_table(options.strategy, options.hash, options.capacity, options.grow_at)
     except ValueError as error:
