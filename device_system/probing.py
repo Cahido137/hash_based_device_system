@@ -68,3 +68,40 @@ class LinearTable(HashTable[int | None]):
         self.slots = replacement.slots
 
 
+class QuadraticTable(LinearTable):
+    def __init__(self, capacity: int, hash_fn: HashFunction, grow_at: float | None = None):
+        if capacity < 1 or capacity & (capacity - 1):
+            raise ValueError("二次探测使用三角数偏移，容量必须为 2 的幂")
+        super().__init__(capacity, hash_fn, grow_at)
+
+    def _addresses(self, key: int) -> Iterator[int]:
+        """按三角数偏移探测，覆盖二次幂容量下的所有槽位。
+
+        Args:
+            key: 设备编号。
+
+        Yields:
+            依次访问的槽位下标。
+        """
+        address = self.hash_fn(key, self.capacity)
+        for step in range(1, self.capacity + 1):
+            yield address
+            address = (address + step) % self.capacity
+
+
+class DoubleHashTable(LinearTable):
+    def _addresses(self, key: int) -> Iterator[int]:
+        """选择与容量互素的第二步长，保证探测可以遍历全表。
+
+        Args:
+            key: 设备编号。
+
+        Yields:
+            依次访问的槽位下标。
+        """
+        start = self.hash_fn(key, self.capacity)
+        step = 1 + (key // self.capacity) % max(1, self.capacity - 1)
+        while gcd(step, self.capacity) != 1:
+            step += 1
+        for offset in range(self.capacity):
+            yield (start + step * offset) % self.capacity
