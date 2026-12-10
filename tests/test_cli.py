@@ -40,6 +40,39 @@ def test_script_entry_point():
     assert "config" in result.stdout
 
 
+@pytest.mark.parametrize("strategy", ["linear", "quadratic", "double"])
+def test_restarted_terminal_loads_csv_saved_after_import_growth(tmp_path, strategy):
+    source = tmp_path / "设备 清单.csv"
+    saved = tmp_path / "保存 结果.csv"
+    records = [
+        "1,设备1,北,温度,online",
+        "9,设备9,南,门锁,offline",
+        "17,设备17,西,电力,unknown",
+        "25,设备25,东,门锁,error",
+        "33,设备33,北,温度,offline",
+    ]
+    source.write_text("id,name,region,device_type,status\n" + "\n".join(records) + "\n",
+                      encoding="utf-8")
+    command = [sys.executable, "-X", "utf8", "-m", "device_system",
+               "--strategy", strategy, "--capacity", "2"]
+
+    before = subprocess.run(
+        command, input=f'import "{source.as_posix()}"\ntable\nsave "{saved.as_posix()}"\nquit\n',
+        encoding="utf-8", capture_output=True,
+    )
+    assert before.returncode == 0, before.stderr
+    assert "容量 8 | 设备 5" in before.stdout
+    assert "已保存" in before.stdout
+
+    after = subprocess.run(
+        command, input=f'load "{saved.as_posix()}"\nsearch\nsearch region=北 device_type=温度\nquit\n',
+        encoding="utf-8", capture_output=True,
+    )
+    assert after.returncode == 0, after.stderr
+    expected = [record.replace(",", "\t") for record in records]
+    assert after.stdout.splitlines() == ["恢复 5 台设备", *expected, expected[0], expected[4]]
+
+
 def test_fold_calculation_and_resize_trace():
     terminal = Terminal(DeviceService(make_table("linear", "folding", 2, 1.0)))
     terminal.execute("add 123456 温度计 北 温度 online")

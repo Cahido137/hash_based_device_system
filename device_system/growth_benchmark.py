@@ -1,12 +1,12 @@
 import argparse
 import csv
-import math
 import statistics
 import sys
 from time import perf_counter_ns
 
 from .benchmark import dataset
 from .config import HASH_FUNCTIONS, STRATEGIES, make_table
+from .table import reaches_growth_threshold
 
 
 def measure_growth(strategy: str, function: str, capacity: int, threshold: float, repeats: int):
@@ -24,7 +24,8 @@ def measure_growth(strategy: str, function: str, capacity: int, threshold: float
     """
     if capacity < 2 or not 0 < threshold <= 1 or repeats < 1:
         raise ValueError("容量至少为 2，阈值应在 (0,1]，至少测量一轮")
-    count = math.ceil(capacity * threshold)
+    count = next(size for size in range(1, capacity + 1)
+                 if reaches_growth_threshold(size, capacity, threshold))
     rows, _, _ = dataset("random", capacity, count, 42)
     results = []
     for grow_at in (None, threshold):
@@ -33,9 +34,17 @@ def measure_growth(strategy: str, function: str, capacity: int, threshold: float
             table = make_table(strategy, function, capacity, grow_at)
             for row in rows[:-1]:
                 table.insert(row)
+            if table.capacity != capacity:
+                raise RuntimeError("计时前已发生扩容")
+
             start = perf_counter_ns()
             table.insert(rows[-1])
-            samples.append(perf_counter_ns() - start)
+            elapsed = perf_counter_ns() - start
+
+            did_grow = table.capacity > capacity
+            if did_grow != (grow_at is not None):
+                raise RuntimeError("计时插入的扩容状态与实验分组不符")
+            samples.append(elapsed)
         results.append((table.capacity, int(statistics.median(samples))))
     return results
 

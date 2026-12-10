@@ -9,6 +9,11 @@ HashFunction = Callable[[int, int], int]
 Position = TypeVar("Position")
 
 
+def reaches_growth_threshold(size: int, capacity: int, threshold: float) -> bool:
+    """判断指定设备数的装填因子是否达到扩容阈值。"""
+    return size / capacity >= threshold
+
+
 @dataclass(slots=True)
 class Trace:
     steps: list[tuple[int, int | None, str]] = field(default_factory=list)
@@ -89,16 +94,17 @@ class HashTable(ABC, Generic[Position]):
         position, existing = self._locate(device.id, trace)
         if existing is not None:
             raise ValueError(f"设备编号重复: {device.id}")
-        if self.grow_at is not None and (self.size + 1) / self.capacity >= self.grow_at:
+        next_size = self.size + 1
+        if self.grow_at is not None and reaches_growth_threshold(next_size, self.capacity, self.grow_at):
             capacity = self.capacity * 2
-            while (self.size + 1) / capacity >= self.grow_at:
+            while reaches_growth_threshold(next_size, capacity, self.grow_at):
                 capacity *= 2
             if trace is not None:
                 trace.resize_step = len(trace.steps)
             self._resize(capacity, trace)
             position, _ = self._locate(device.id, trace)
         self._write(position, device)
-        self.size += 1
+        self.size = next_size
 
     def _resize(self, capacity: int, trace: Trace | None) -> None:
         """重算地址并将现有记录迁入新表。

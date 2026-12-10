@@ -1,176 +1,178 @@
-name: Release binaries
+name: CI and release
 
 on:
-  create:
-  workflow_dispatch:
-    inputs:
-      ref:
-        description: "Tag or ref to build (e.g. refs/tags/v0.2.0). Empty = github.ref"
-        required: false
-        default: ""
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: ci-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYTHONUTF8: '1'
 
 jobs:
-  build:
-    if: >
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'create' && startsWith(github.ref, 'refs/tags/v'))
+  test-and-package:
+    name: Test and package (${{ matrix.platform }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            artifact_os: windows
-            artifact_arch: amd64
-          - os: macos-latest
-            artifact_os: macos
-            artifact_arch: arm64
-    runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        shell: bash
-        working-directory: build
+          - platform: Windows x64
+            runner: windows-2025
+            architecture: x64
+            machine: amd64
+          - platform: macOS arm64
+            runner: macos-15
+            architecture: arm64
+            machine: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
     steps:
-      - name: Resolve ref
-        id: ref
-        shell: bash
-        working-directory: ${{ github.workspace }}
-        run: |
-          REF='${{ inputs.ref }}'
-          if [ -z "$REF" ]; then
-            REF='${{ github.ref }}'
-          fi
-          echo "ref=$REF" >> "$GITHUB_OUTPUT"
-          echo "Building ref=$REF"
-
-      - name: Checkout tagged source
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
-          ref: ${{ steps.ref.outputs.ref }}
-          path: build
+          persist-credentials: false
 
-      - name: Checkout packaging from default branch
-        uses: actions/checkout@v4
+      - uses: actions/setup-python@v7
         with:
-          ref: main
-          path: packaging-src
-          sparse-checkout: |
-            packaging
+          python-version: '3.12'
+          architecture: ${{ matrix.architecture }}
+          cache: pip
+          cache-dependency-path: |
+            requirements-dev.txt
             requirements-release.txt
-          sparse-checkout-cone-mode: false
 
-      - name: Overlay packaging files
+      - name: Check Python architecture
+        env:
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+        run: python -c "import os, platform; machine = platform.machine().lower(); assert machine == os.environ['EXPECTED_MACHINE'], machine; print(machine)"
+
+      - name: Install test and packaging dependencies
+        run: python -m pip install -r requirements-dev.txt -r requirements-release.txt
+
+      - name: Run full test suite
+        if: runner.os != 'Windows'
+        run: python -m pytest -q -rs
+
+      - name: Run full Windows test suite
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -m pytest -q -rs --ignore=tests/test_gui.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # A fresh Tcl interpreter process keeps Tk initialization independent between tests.
+          $collected = python -m pytest -q --collect-only tests/test_gui.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $guiTests = @($collected | Where-Object { $_ -match '^[^:]*test_gui\.py::' })
+          if ($guiTests.Count -eq 0) { throw 'No Tk tests were collected' }
+          foreach ($testCase in $guiTests) {
+            python -m pytest -q -rs $testCase
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Write-Host "Passed $($guiTests.Count) Tk test cases in separate processes"
+
+      - name: Set package version
         shell: bash
-        working-directory: ${{ github.workspace }}
         run: |
-          rm -rf build/packaging
-          cp -R packaging-src/packaging build/packaging
-          cp packaging-src/requirements-release.txt build/requirements-release.txt
-          ls -la build/packaging
-          test -f build/packaging/gui.spec
-          test -f build/packaging/cli.spec
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install PyInstaller
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements-release.txt
-
-      - name: Detect GUI / CLI mode
-        id: mode
-        run: |
-          if [ -f device_system/gui.py ]; then
-            echo "mode=gui" >> "$GITHUB_OUTPUT"
-            echo "spec=packaging/gui.spec" >> "$GITHUB_OUTPUT"
-            echo "Detected GUI build"
-          else
-            echo "mode=cli" >> "$GITHUB_OUTPUT"
-            echo "spec=packaging/cli.spec" >> "$GITHUB_OUTPUT"
-            echo "No gui.py — falling back to CLI build"
-          fi
-
-      - name: Build with PyInstaller
-        run: |
-          python -m PyInstaller --noconfirm --clean "${{ steps.mode.outputs.spec }}"
-          test -d dist/HashDeviceSystem
-
-      - name: Package zip
-        id: zip
-        run: |
-          TAG_NAME='${{ steps.ref.outputs.ref }}'
-          TAG_NAME="${TAG_NAME##*/}"
-          MODE='${{ steps.mode.outputs.mode }}'
-          NAME="HashDeviceSystem-${TAG_NAME}-${{ matrix.artifact_os }}-${{ matrix.artifact_arch }}-${MODE}"
-          mkdir -p ../artifacts
-          (
-            cd dist
-            if command -v zip >/dev/null 2>&1; then
-              zip -r "../../artifacts/${NAME}.zip" HashDeviceSystem
-            else
-              powershell -NoProfile -Command "Compress-Archive -Path 'HashDeviceSystem' -DestinationPath '../../artifacts/${NAME}.zip' -Force"
+          set -euo pipefail
+          version=0.0.0
+          label=ci
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Release tag must use vMAJOR.MINOR.PATCH" >&2
+              exit 1
             fi
-          )
-          ls -la ../artifacts
-          echo "asset=${NAME}.zip" >> "$GITHUB_OUTPUT"
+            version=${GITHUB_REF_NAME#v}
+            label=$GITHUB_REF_NAME
+          fi
+          echo "APP_VERSION=$version" >> "$GITHUB_ENV"
+          echo "PACKAGE_LABEL=$label" >> "$GITHUB_ENV"
+          echo "Building packages from $(git rev-parse HEAD)"
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - name: Build GUI application
+        run: python -m PyInstaller --noconfirm --clean packaging/gui.spec
+
+      - name: Install and launch Windows package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          $artifacts = (New-Item -ItemType Directory -Force artifacts).FullName
+          $name = "HashDeviceSystem-$env:PACKAGE_LABEL-windows-x64"
+          & $compiler "/DAppVersion=$env:APP_VERSION" "/O$artifacts" "/F$name" packaging/windows.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $installed = Join-Path $env:RUNNER_TEMP 'hash-device-installed'
+          $setupArgs = '/SP-', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', ('/DIR="{0}"' -f $installed)
+          $setup = Start-Process -FilePath (Join-Path $artifacts "$name.exe") -ArgumentList $setupArgs -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { exit $setup.ExitCode }
+          python -c "import subprocess, sys; subprocess.run(sys.argv[1:], check=True, timeout=30)" (Join-Path $installed 'HashDeviceSystem.exe') --smoke-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host 'Windows installer and installed Tk GUI launch passed'
+
+      - name: Mount and launch macOS package
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage=$(mktemp -d)
+          mountpoint=$(mktemp -d)
+          trap 'hdiutil detach -quiet "$mountpoint" 2>/dev/null || true' EXIT
+          app=HashDeviceSystem.app
+          mkdir -p artifacts
+          image="artifacts/HashDeviceSystem-$PACKAGE_LABEL-macos-arm64.dmg"
+          ditto "dist/$app" "$stage/$app"
+          ln -s /Applications "$stage/Applications"
+          hdiutil create -quiet -srcfolder "$stage" -volname HashDeviceSystem -format UDZO "$image"
+          hdiutil attach -quiet -nobrowse -readonly -mountpoint "$mountpoint" "$image"
+          installed="$RUNNER_TEMP/hash-device-installed/$app"
+          ditto "$mountpoint/$app" "$installed"
+          codesign --verify --deep --strict "$installed"
+          executable="$installed/Contents/MacOS/HashDeviceSystem"
+          lipo "$executable" -verify_arch arm64
+          python -c "import subprocess, sys; subprocess.run(sys.argv[1:], check=True, timeout=30)" "$executable" --smoke-test
+          echo "macOS disk image and installed Tk GUI launch passed"
+
+      - name: Upload verified package
+        uses: actions/upload-artifact@v7
         with:
-          name: ${{ steps.zip.outputs.asset }}
-          path: artifacts/${{ steps.zip.outputs.asset }}
+          name: package-${{ matrix.runner }}
+          path: artifacts/
           if-no-files-found: error
 
   publish:
-    needs: build
+    if: github.ref_type == 'tag'
+    needs: test-and-package
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - name: Resolve ref
-        id: ref
-        shell: bash
-        run: |
-          REF='${{ inputs.ref }}'
-          if [ -z "$REF" ]; then
-            REF='${{ github.ref }}'
-          fi
-          TAG="${REF##*/}"
-          echo "ref=$REF" >> "$GITHUB_OUTPUT"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-
-      - name: Download all build artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
-          path: dist-assets
+          pattern: package-*
+          path: artifacts
           merge-multiple: true
 
-      - name: List assets
-        run: ls -laR dist-assets
-
-      - name: Create or update GitHub Release
+      - name: Publish the two verified installers
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.ref.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          ASSETS=(dist-assets/*.zip)
-          if [ ${#ASSETS[@]} -eq 0 ]; then
-            echo "No zip assets found" >&2
-            exit 1
-          fi
-          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            echo "Release $TAG exists — uploading/clobbering assets"
-            gh release upload "$TAG" "${ASSETS[@]}" --repo "${{ github.repository }}" --clobber
-          else
-            echo "Creating release $TAG"
-            gh release create "$TAG" "${ASSETS[@]}" \
-              --repo "${{ github.repository }}" \
-              --title "$TAG" \
-              --notes "Automated Windows / macOS binaries for \`$TAG\`."
-          fi
-          gh release view "$TAG" --repo "${{ github.repository }}"
+          windows="HashDeviceSystem-$GITHUB_REF_NAME-windows-x64.exe"
+          macos="HashDeviceSystem-$GITHUB_REF_NAME-macos-arm64.dmg"
+          cd artifacts
+          test -s "$windows"
+          test -s "$macos"
+          sha256sum "$windows" "$macos" > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" "$windows" "$macos" SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "题目二答辩版 $GITHUB_REF_NAME" \
+            --notes "Windows x64 下载并运行 .exe。Apple 芯片 Mac 打开 .dmg 后将应用拖入 Applications。Windows 和 macOS 的安装后启动检查均已通过。构建提交：$GITHUB_SHA。"

@@ -2,6 +2,7 @@
 """One-folder GUI build for HashDeviceSystem."""
 
 import os
+import sys
 
 from PyInstaller.utils.hooks import collect_submodules
 
@@ -49,3 +50,11 @@ coll = COLLECT(
     upx_exclude=[],
     name='HashDeviceSystem',
 )
+
+if sys.platform == 'darwin':
+    app = BUNDLE(
+        coll,
+        name='HashDeviceSystem.app',
+        bundle_identifier='io.github.cahido137.hashdevicesystem',
+        version=os.environ.get('APP_VERSION', '0.0.0'),
+    )

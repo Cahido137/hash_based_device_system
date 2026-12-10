@@ -3,7 +3,7 @@
 Hash-based IoT Device Lookup System
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue?logo=python&logoColor=white)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/tests-92%20passed-brightgreen)](./tests)
+[![CI](https://github.com/Cahido137/hash_based_device_system/actions/workflows/release.yml/badge.svg?branch=main)](https://github.com/Cahido137/hash_based_device_system/actions/workflows/release.yml)
 [![pytest](https://img.shields.io/badge/pytest-8.x-yellow?logo=pytest)](https://docs.pytest.org/)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey)](#快速开始)
 [![GUI](https://img.shields.io/badge/GUI-Tkinter-orange)](#图形界面要点)
@@ -84,14 +84,17 @@ REPL 命令包括 `help`、`add`、`find`、`delete`、`import_csv`、`load`、`
 
 ### 发布
 
-阶段版本会打 `v*` tag，GitHub Actions 自动打 Windows / macOS 包：
-https://github.com/Cahido137/hash_based_device_system/releases
+从 [GitHub Releases](https://github.com/Cahido137/hash_based_device_system/releases) 下载对应平台的安装包和 `SHA256SUMS.txt`。
+
+- Windows x64 运行 `windows-x64.exe` 安装包，安装后可从开始菜单启动。
+- Apple 芯片 Mac 打开 `macos-arm64.dmg`，将应用拖入 Applications。
+
+GitHub Actions 在 PR 和 `main` 上运行完整测试及安装后启动检查。推送 `vMAJOR.MINOR.PATCH` 标签后，工作流从该标签构建两端安装包，并在两端启动检查通过后发布。Windows 安装包未添加 Authenticode 签名，macOS 应用使用临时签名且未经 Apple 公证。
 
 ## 测试
 
 ```bash
 python -m pytest -q
-# 预期：92 passed
 ```
 
 ### 性能实验
@@ -115,6 +118,12 @@ python -m device_system.growth_benchmark
 构建页的「冲突处理策略」下拉只改右侧表。容量不是 2 的幂时选二次探测会失败并报错；先把容量改成 16 再切。
 
 开启自动扩容后容量按实现倍增，二次探测倍增后仍是 2 的幂。界面上的公式标签（如 `h(k) = k mod 16`）跟实际容量更新。
+
+### 操作动画和滚动
+
+在构建页查找或插入设备后，上方两个散列表会自动播放，并各自滚动到当前访问的地址。较长的链表也会横向跟随正在比较的节点。双表上方可暂停、重播或前后单步；插入触发扩容时会显示容量变化和迁移地址。
+
+把鼠标移到页面或表格上即可滚动。内层内容滚到头或底后，继续同向滚动会带动整页。表格可用 Shift + 滚轮横向查看。
 
 ## CSV 导入
 
@@ -148,6 +157,8 @@ id,name,region,device_type,status
 - 默认容量 10：`python -m device_system.gui --capacity 10`；二次探测建议用 16
 
 自动扩容阈值目前靠启动参数 `--grow-at`，界面里没有单独开关。
+
+现场演示的启动命令、操作顺序和预期结果见 [题目二答辩演示](experiments/defense-demo.md)。
 
 ## 测试
 
