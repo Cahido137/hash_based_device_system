@@ -78,6 +78,32 @@ def wheel_targets(widget):
         widget = widget.master
 
 
+def sync_device_rows(tree: ttk.Treeview, devices: list[Device]) -> None:
+    """按设备编号更新行，保留仍存在的选中项和首个可见设备。"""
+    previous = tree.get_children()
+    remaining = set(previous)
+    top_index = int(round(tree.yview()[0] * len(previous)))
+    top_id = previous[top_index] if top_index < len(previous) else None
+    order = []
+    for device in devices:
+        iid = str(device.id)
+        order.append(iid)
+        values = (iid, device.name, device.region, device.device_type, STATUS_LABELS[device.status])
+        if iid in remaining:
+            remaining.remove(iid)
+            if tuple(map(str, tree.item(iid, "values"))) != values:
+                tree.item(iid, values=values)
+        else:
+            tree.insert("", "end", iid=iid, values=values)
+    if remaining:
+        tree.delete(*remaining)
+    if order != list(previous):
+        if tuple(order) != tree.get_children():
+            tree.set_children("", *order)
+        if top_id in order:
+            tree.yview_moveto(order.index(top_id) / len(order))
+
+
 class ScrollableFrame(ttk.Frame):
     """整页垂直滚动容器：Canvas + 滚动条 + 内部 Frame。"""
 
@@ -119,7 +145,9 @@ class HashBuildView(ttk.Frame):
         self._demo_steps: tuple[list[DemoStep], list[DemoStep]] = ([], [])
         self._demo_index = 0
         self._demo_timer: str | None = None
+        self._migration_batch = 1
         self._state: ComparisonState | None = None
+        self._insert_start: ComparisonState | None = None
         self._before_insert: ComparisonState | None = None
         self.scroll = ScrollableFrame(self)
         self.scroll.pack(fill="both", expand=True)
@@ -206,7 +234,10 @@ class HashBuildView(ttk.Frame):
         self.demo_next = ttk.Button(
             self.demo_controls, text="下一步", command=lambda: self.seek_demo(self._demo_index + 1)
         )
-        for button in (self.demo_reset, self.demo_previous, self.demo_play, self.demo_next):
+        self.demo_end = ttk.Button(
+            self.demo_controls, text="跳到结果", command=lambda: self.seek_demo(max(map(len, self._demo_steps)) - 1)
+        )
+        for button in (self.demo_reset, self.demo_previous, self.demo_play, self.demo_next, self.demo_end):
             button.pack(side="left", padx=(0, 4))
 
         self.tables = mid = ttk.Frame(root, style="Content.TFrame")
@@ -287,7 +318,10 @@ class HashBuildView(ttk.Frame):
             "double": "double · 双重散列",
         }
         self.probe_var.set(probe_labels.get(probe, probe_labels["linear"]))
-        ids = "、".join(str(i) for i in state.input_ids) if state.input_ids else "（空）"
+        shown_ids = 8
+        ids = "、".join(str(i) for i in state.input_ids[:shown_ids]) or "（空）"
+        if len(state.input_ids) > shown_ids:
+            ids += f" 等 {len(state.input_ids)} 台"
         self.input_label.configure(text=f"输入数据：{ids}")
 
     def _reveal_tables(self) -> None:
@@ -305,7 +339,10 @@ class HashBuildView(ttk.Frame):
             self.pause_demo()
             self._demo_steps = steps
             self._demo_index = 0
-            before = self._state
+            migrations = max(sum(step.state == "migrate" for step in side) for side in steps)
+            self._migration_batch = max(1, (migrations + 11) // 12)
+            before = self._insert_start or self._state
+            self._insert_start = None
             self._before_insert = (
                 before if first and first.op == "insert" and before and
                 before.capacity == first.capacity and state.input_ids == [*before.input_ids, first.device_id]
@@ -313,12 +350,16 @@ class HashBuildView(ttk.Frame):
             )
         self._state = state
 
-    def _render_demo_frame(self, *, follow: bool = False) -> None:
+    def remember_insert_start(self, state: ComparisonState) -> None:
+        self._insert_start = state
+
+    def _render_demo_frame(self, *, follow: bool = False, smooth: bool = False, grouped: int = 1) -> None:
         index = self._demo_index
         total = max(map(len, self._demo_steps))
         if total:
             operation = "查找" if self._demo_steps[0][0].op == "find" else "插入"
-            self.demo_progress.set(f"{operation} · {index + 1} / {total} 步")
+            batch = f" · 迁移 {grouped} 步" if grouped > 1 else ""
+            self.demo_progress.set(f"{operation} · {index + 1} / {total} 步{batch}")
         else:
             self.demo_progress.set("查找或插入后自动演示")
         advanced = "normal" if index < total - 1 else "disabled"
@@ -326,6 +367,7 @@ class HashBuildView(ttk.Frame):
         self.demo_previous.configure(state=previous)
         self.demo_reset.configure(state=previous)
         self.demo_next.configure(state=advanced)
+        self.demo_end.configure(state=advanced)
         self.demo_play.configure(
             state="normal" if total > 1 else "disabled",
             text="暂停" if self._demo_timer is not None else "播放",
@@ -341,17 +383,21 @@ class HashBuildView(ttk.Frame):
                 else:
                     pending = steps[0].device_id
             card.render(snapshot, animate=step is not None)
-            card.show_step(step, pending=pending, follow=follow)
+            card.show_step(step, pending=pending, follow=follow, smooth=smooth)
 
     def start_demo(self) -> None:
         """从首帧开始自动播放当前操作。"""
         self.seek_demo(0)
-        self.toggle_demo()
+        if max(map(len, self._demo_steps)) > 1:
+            self._schedule_demo()
+            self.demo_play.configure(text="暂停")
 
     def seek_demo(self, index: int) -> None:
         self.pause_demo()
         total = max(map(len, self._demo_steps))
         self._demo_index = min(max(0, index), max(0, total - 1))
+        self.chain_card.resume_follow()
+        self.probe_card.resume_follow()
         if total:
             self._reveal_tables()
         self._render_demo_frame(follow=True)
@@ -366,21 +412,38 @@ class HashBuildView(ttk.Frame):
             return
         if self._demo_index == total - 1:
             self._demo_index = 0
+        self.chain_card.resume_follow()
+        self.probe_card.resume_follow()
         self._reveal_tables()
-        self._demo_timer = self.after(650, self._advance_demo)
+        self._schedule_demo()
         self._render_demo_frame(follow=True)
+
+    def _schedule_demo(self) -> None:
+        self._demo_timer = self.after(650, self._advance_demo)
 
     def _advance_demo(self) -> None:
         self._demo_timer = None
-        self._demo_index += 1
-        if self._demo_index < max(map(len, self._demo_steps)) - 1:
-            self._demo_timer = self.after(650, self._advance_demo)
-        self._render_demo_frame(follow=True)
+        first = index = self._demo_index + 1
+        last = max(map(len, self._demo_steps)) - 1
+        # 只成组播放连续的迁移帧，任何一侧的探测和写入帧都照常保留。
+        while index < min(first + self._migration_batch - 1, last) and all(
+            (index + 1 >= len(side) or side[index + 1].state == "migrate")
+            and (index >= len(side) or side[index].state == "migrate")
+            for side in self._demo_steps
+        ):
+            index += 1
+        self._demo_index = index
+        if index < last:
+            self._schedule_demo()
+        self._render_demo_frame(follow=True, smooth=index < last, grouped=index - first + 1)
 
     def pause_demo(self) -> None:
         if self._demo_timer is not None:
             self.after_cancel(self._demo_timer)
             self._demo_timer = None
+            self.demo_play.configure(text="播放")
+        self.chain_card.stop_follow()
+        self.probe_card.stop_follow()
 
     def destroy(self) -> None:
         self.pause_demo()
@@ -442,20 +505,26 @@ def table_row_top(index: int) -> int:
 
 def reveal_canvas_range(canvas: tk.Canvas, axis: str, start: float, end: float) -> None:
     """滚动最少的距离，让给定内容进入视口。"""
+    fraction = canvas_reveal_fraction(canvas, axis, start, end)
+    if fraction is not None:
+        getattr(canvas, f"{axis}view_moveto")(fraction)
+
+
+def canvas_reveal_fraction(canvas: tk.Canvas, axis: str, start: float, end: float) -> float | None:
     left, top, right, bottom = map(float, canvas.tk.splitlist(canvas.cget("scrollregion")))
     origin, extent, viewport, offset = (
         (top, bottom - top, canvas.winfo_height(), canvas.canvasy(0)) if axis == "y"
         else (left, right - left, canvas.winfo_width(), canvas.canvasx(0))
     )
     if extent <= viewport:
-        return
-    if start < offset or end - start > viewport:
+        return None
+    if end - start > viewport or start < offset:
         position = start
     elif end > offset + viewport:
         position = end - viewport
     else:
-        return
-    getattr(canvas, f"{axis}view_moveto")((position - origin) / extent)
+        return None
+    return max(0, min((position - origin) / extent, 1 - viewport / extent))
 
 
 class StrategyCard(ttk.Frame):
@@ -467,6 +536,10 @@ class StrategyCard(ttk.Frame):
         self._snapshot: StrategySnapshot | None = None
         self._animate = False
         self._pending: str | None = None
+        self._focus_address: int | None = None
+        self._painted_rows: set[int] = set()
+        self._follow_suspended = False
+        self._follow_timer: str | None = None
         self.title_label = ttk.Label(self, text=title, style="CardTitle.TLabel")
         self.title_label.pack(anchor="w", pady=(0, 4))
         self.step_status = tk.Label(self, text=" ", width=1, height=2, anchor="w",
@@ -485,9 +558,10 @@ class StrategyCard(ttk.Frame):
             height=TABLE_VIEWPORT_HEIGHT,
             yscrollincrement=1,
         )
-        self.v_scroll = ttk.Scrollbar(body, orient="vertical", command=self.canvas.yview)
-        self.h_scroll = ttk.Scrollbar(body, orient="horizontal", command=self.canvas.xview)
-        self.canvas.configure(yscrollcommand=self.v_scroll.set, xscrollcommand=self.h_scroll.set)
+        self.v_scroll = ttk.Scrollbar(body, orient="vertical", command=lambda *args: self._manual_view("y", *args))
+        self.h_scroll = ttk.Scrollbar(body, orient="horizontal", command=lambda *args: self._manual_view("x", *args))
+        self.canvas.configure(yscrollcommand=self._on_yview, xscrollcommand=self.h_scroll.set)
+        self.canvas.bind("<Configure>", lambda _event: self._draw_visible_rows())
         self.canvas.grid(row=0, column=0, sticky="nsew")
         self.v_scroll.grid(row=0, column=1, sticky="ns")
         self.h_scroll.grid(row=1, column=0, sticky="ew")
@@ -495,6 +569,7 @@ class StrategyCard(ttk.Frame):
         # 仅标记滚轮目标，由 DeviceSystemApp 统一路由，避免双栏 bind_all 互相抢绑
         self._wheel_target = self.canvas
         self.canvas._wheel_target = self.canvas
+        self.canvas._on_manual_scroll = self.suspend_follow
         body._wheel_target = self.canvas
         self.v_scroll._wheel_target = self.canvas
         self.h_scroll._wheel_target = self.canvas
@@ -521,6 +596,9 @@ class StrategyCard(ttk.Frame):
         self._snapshot = snapshot
         self._animate = animate
         self._pending = None
+        self._focus_address = None
+        self._painted_rows.clear()
+        self.stop_follow()
         self.canvas.delete("all")
         viewport_w = max(self.canvas.winfo_width(), 320)
         self.canvas.create_text(
@@ -541,40 +619,72 @@ class StrategyCard(ttk.Frame):
             font=("PingFang SC", 10),
         )
         max_x = viewport_w
-        for index, bucket in enumerate(snapshot.buckets):
-            y = table_row_top(index)
-            self.canvas.create_text(
-                24,
-                y + 12,
-                text=str(bucket.address),
-                fill=COLOR_TEXT,
-                font=("Helvetica", 11),
-            )
-            x = 70
-            if not bucket.device_ids and (not bucket.states or bucket.states == ["empty"]):
-                self.canvas.create_text(x, y + 12, text="—", anchor="w", fill=COLOR_MUTED)
-                max_x = max(max_x, x + 24)
-            elif bucket.states == ["deleted"]:
-                chip_w = self._chip(x, y, "删除标记", "deleted")
-                max_x = max(max_x, x + chip_w + 16)
-            else:
-                for offset, device_id in enumerate(bucket.device_ids):
-                    state = bucket.states[offset] if not animate and offset < len(bucket.states) else "normal"
-                    chip_w = self._chip(x, y, str(device_id), state, (f"device-{device_id}", f"entry-{device_id}"))
-                    x += chip_w + 8
-                    if self.chain_mode and offset < len(bucket.device_ids) - 1:
-                        self.canvas.create_text(x, y + 12, text="→", fill=COLOR_MUTED, font=("Helvetica", 12),
-                                                tags=(f"entry-{bucket.device_ids[offset + 1]}",))
-                        x += 16
-                max_x = max(max_x, x + 16)
+        if self.chain_mode:
+            for bucket in snapshot.buckets:
+                if bucket.device_ids:
+                    width = sum(self._chip_width(str(device_id)) + 8 for device_id in bucket.device_ids)
+                    max_x = max(max_x, 86 + width + (len(bucket.device_ids) - 1) * 16)
+        elif snapshot.buckets:
+            max_x = max(max_x, 94 + max(
+                (self._chip_width(str(bucket.device_ids[0])) for bucket in snapshot.buckets if bucket.device_ids),
+                default=0,
+            ))
         content_h = table_content_height(len(snapshot.buckets))
-        self.canvas.configure(scrollregion=(0, 0, max(max_x, viewport_w), content_h))
+        self.canvas.configure(scrollregion=(0, 0, max_x, content_h))
+        self._draw_visible_rows()
         if snapshot.search_count is None:
             self.footer.configure(text="查找次数：—")
         else:
             self.footer.configure(text=f"查找次数：{snapshot.search_count}")
 
-    def show_step(self, step: DemoStep | None, *, pending: int | None, follow: bool) -> None:
+    def _on_yview(self, first: str, last: str) -> None:
+        self.v_scroll.set(first, last)
+        self._draw_visible_rows()
+
+    def _draw_visible_rows(self) -> None:
+        if self._snapshot is None:
+            return
+        canvas = self.canvas
+        height = canvas.winfo_height()
+        if height <= 1:
+            height = canvas.winfo_pixels(canvas.cget("height"))
+        top = canvas.canvasy(0)
+        first = max(0, int((top - TABLE_START_Y) // TABLE_ROW_HEIGHT) - 2)
+        last = min(len(self._snapshot.buckets), int((top + height - TABLE_START_Y) // TABLE_ROW_HEIGHT) + 3)
+        visible = set(range(first, last))
+        if self._focus_address is not None:
+            visible.add(self._focus_address)
+        for index in self._painted_rows - visible:
+            canvas.delete(f"row-{index}")
+        for index in sorted(visible - self._painted_rows):
+            self._draw_row(index)
+        self._painted_rows = visible
+        if self._pending:
+            canvas.itemconfigure(self._pending, state="hidden")
+        canvas.tag_raise("active-step")
+
+    def _draw_row(self, index: int) -> None:
+        bucket = self._snapshot.buckets[index]
+        y = table_row_top(index)
+        tag = f"row-{index}"
+        canvas = self.canvas
+        canvas.create_text(24, y + 12, text=str(bucket.address), fill=COLOR_TEXT, font=("Helvetica", 11), tags=(tag,))
+        x = 70
+        if not bucket.device_ids:
+            if bucket.states == ["deleted"]:
+                self._chip(x, y, "删除标记", "deleted", (tag,))
+            else:
+                canvas.create_text(x, y + 12, text="—", anchor="w", fill=COLOR_MUTED, tags=(tag,))
+            return
+        for offset, device_id in enumerate(bucket.device_ids):
+            state = bucket.states[offset] if not self._animate and offset < len(bucket.states) else "normal"
+            x += self._chip(x, y, str(device_id), state, (tag, f"device-{device_id}", f"entry-{device_id}")) + 8
+            if self.chain_mode and offset < len(bucket.device_ids) - 1:
+                canvas.create_text(x, y + 12, text="→", fill=COLOR_MUTED, font=("Helvetica", 12),
+                                   tags=(tag, f"entry-{bucket.device_ids[offset + 1]}",))
+                x += 16
+
+    def show_step(self, step: DemoStep | None, *, pending: int | None, follow: bool, smooth: bool = False) -> None:
         canvas = self.canvas
         canvas.delete("active-step")
         pending_tag = f"entry-{pending}" if pending is not None else None
@@ -584,6 +694,8 @@ class StrategyCard(ttk.Frame):
             if pending_tag:
                 canvas.itemconfigure(pending_tag, state="hidden")
             self._pending = pending_tag
+        self._focus_address = step.address if step and 0 <= step.address < len(self._snapshot.buckets) else None
+        self._draw_visible_rows()
         if step is None:
             self.step_status.configure(text=" ", bg=COLOR_BG)
             return
@@ -611,14 +723,53 @@ class StrategyCard(ttk.Frame):
             left, top, right, bottom = 6, y, 114, y + 26
         canvas.create_rectangle(left - 2, top - 2, right + 2, bottom + 2, outline=color,
                                 width=3, tags=("active-step",))
-        if follow:
-            reveal_canvas_range(canvas, "y", top - 5, bottom + 5)
-            reveal_canvas_range(canvas, "x", max(0, left - 5), right + 8)
+        if follow and not self._follow_suspended:
+            self._follow_step(left, top, right, bottom, smooth)
+
+    def _manual_view(self, axis: str, *args) -> None:
+        self.suspend_follow()
+        getattr(self.canvas, f"{axis}view")(*args)
+
+    def suspend_follow(self) -> None:
+        self._follow_suspended = True
+        self.stop_follow()
+
+    def resume_follow(self) -> None:
+        self._follow_suspended = False
+
+    def stop_follow(self) -> None:
+        if self._follow_timer is not None:
+            self.after_cancel(self._follow_timer)
+            self._follow_timer = None
+
+    def _follow_step(self, left: float, top: float, right: float, bottom: float, smooth: bool) -> None:
+        self.stop_follow()
+        canvas = self.canvas
+        movements = []
+        for axis, start, end in (("x", max(0, left - 5), right + 8), ("y", top - 5, bottom + 5)):
+            destination = canvas_reveal_fraction(canvas, axis, start, end)
+            if destination is not None:
+                origin = getattr(canvas, f"{axis}view")()[0]
+                movements.append((getattr(canvas, f"{axis}view_moveto"), origin, destination))
+        if not movements:
+            return
+
+        def move(frame: int) -> None:
+            self._follow_timer = None
+            progress = 1 - (1 - frame / 5) ** 2
+            for view, origin, destination in movements:
+                view(origin + (destination - origin) * progress)
+            if frame < 5:
+                self._follow_timer = self.after(16, move, frame + 1)
+
+        move(1 if smooth else 5)
+
+    @staticmethod
+    def _chip_width(text: str) -> int:
+        return 8 * max(len(text), 2) + 20
 
     def _chip(self, x: int, y: int, text: str, state: str, tags=()) -> int:
-        pad_x = 10
-        text_w = 8 * max(len(text), 2)
-        w = text_w + pad_x * 2
+        w = self._chip_width(text)
         h = 26
         if state == "hit":
             fill, outline, fg = "#E8F5E9", COLOR_GREEN, COLOR_GREEN
@@ -640,6 +791,7 @@ class DeviceManageView(ttk.Frame):
     def __init__(self, master, app: "DeviceSystemApp"):
         super().__init__(master, style="Content.TFrame")
         self.app = app
+        self._result_version: int | None = None
         self.scroll = ScrollableFrame(self)
         self.scroll.pack(fill="both", expand=True)
         root = self.scroll.inner
@@ -708,9 +860,11 @@ class DeviceManageView(ttk.Frame):
     def _add(self) -> None:
         try:
             device = self._parse_device()
+            before = self.app.comparison_state()
             self.app.controller.insert(
                 device.id, device.name, device.region, device.device_type, device.status.value
             )
+            self.app.remember_insert_start(before)
             self.app.refresh()
         except Exception as error:
             messagebox.showerror("新增失败", str(error), parent=self)
@@ -741,21 +895,12 @@ class DeviceManageView(ttk.Frame):
         reverse = {label: status.value for status, label in STATUS_LABELS.items()}
         self.vars["status"].set(reverse.get(values[4], values[4]))
 
-    def render(self, state: ComparisonState) -> None:
-        for item in self.tree.get_children():
-            self.tree.delete(item)
-        for device in self.app.controller.list_devices():
-            self.tree.insert(
-                "",
-                "end",
-                values=(
-                    device.id,
-                    device.name,
-                    device.region,
-                    device.device_type,
-                    STATUS_LABELS.get(device.status, device.status.value),
-                ),
-            )
+    def render(self) -> None:
+        version = self.app.controller.data_version
+        if self._result_version == version:
+            return
+        sync_device_rows(self.tree, self.app.controller.list_devices())
+        self._result_version = version
         self.scroll.update_scrollregion()
 
 
@@ -853,20 +998,7 @@ class SearchView(ttk.Frame):
             messagebox.showerror("查找失败", str(error), parent=self)
 
     def _fill(self, rows: list[Device]) -> None:
-        for item in self.tree.get_children():
-            self.tree.delete(item)
-        for device in rows:
-            self.tree.insert(
-                "",
-                "end",
-                values=(
-                    device.id,
-                    device.name,
-                    device.region,
-                    device.device_type,
-                    STATUS_LABELS.get(device.status, device.status.value),
-                ),
-            )
+        sync_device_rows(self.tree, rows)
 
     def _apply_mode(self) -> None:
         """按当前检索模式重求值；零匹配保持空表。"""
@@ -886,11 +1018,12 @@ class SearchView(ttk.Frame):
         self._fill(rows)
         self.hint.configure(text="命中 1 条" if rows else "未找到设备")
 
-    def render(self, state: ComparisonState) -> None:
-        if self._result_version != state.data_version:
+    def render(self) -> None:
+        version = self.app.controller.data_version
+        if self._result_version != version:
             self._apply_mode()
-            self._result_version = state.data_version
-        self.scroll.update_scrollregion()
+            self._result_version = version
+            self.scroll.update_scrollregion()
 
 
 class PerfView(ttk.Frame):
@@ -899,6 +1032,9 @@ class PerfView(ttk.Frame):
     def __init__(self, master, app: "DeviceSystemApp"):
         super().__init__(master, style="Content.TFrame")
         self.app = app
+        self._chain_lengths: list[int] = []
+        self._max_chain = 1
+        self._bar_range: tuple[int, int] | None = None
         self.scroll = ScrollableFrame(self)
         self.scroll.pack(fill="both", expand=True)
         root = self.scroll.inner
@@ -913,7 +1049,8 @@ class PerfView(ttk.Frame):
         chart.columnconfigure(0, weight=1)
         self.canvas = tk.Canvas(chart, bg=COLOR_CARD, highlightthickness=0, height=220)
         self.h_scroll = ttk.Scrollbar(chart, orient="horizontal", command=self.canvas.xview)
-        self.canvas.configure(xscrollcommand=self.h_scroll.set)
+        self.canvas.configure(xscrollcommand=self._on_xview)
+        self.canvas.bind("<Configure>", lambda _event: self._draw_chart_bars())
         self.canvas.grid(row=0, column=0, sticky="nsew")
         self.h_scroll.grid(row=1, column=0, sticky="ew")
         self.canvas._wheel_target = self.canvas
@@ -940,23 +1077,36 @@ class PerfView(ttk.Frame):
                 f"最近查找次数（{state.probe.name}）：{state.probe.search_count}\n"
             )
         self.summary.configure(text=text)
-        self.canvas.delete("all")
-        # 简单柱状：各地址链长 / 占用；横向可滚动浏览全部地址
-        viewport_w = max(self.canvas.winfo_width(), 480)
-        height = 200
-        base = height - 30
-        n = max(len(state.chain.buckets), state.capacity, 1)
-        bar_w = 24
-        max_chain = max((len(b.device_ids) for b in state.chain.buckets), default=1) or 1
-        for i, bucket in enumerate(state.chain.buckets):
-            x = 30 + i * (bar_w + 4)
-            h = int((len(bucket.device_ids) / max_chain) * (height - 60))
-            self.canvas.create_rectangle(x, base - h, x + bar_w, base, fill=COLOR_NAV_ACTIVE, outline="")
-            self.canvas.create_text(x + bar_w / 2, base + 12, text=str(i), fill=COLOR_MUTED, font=("Helvetica", 8))
-        content_w = max(viewport_w, 30 + n * (bar_w + 4) + 20)
-        self.canvas.configure(scrollregion=(0, 0, content_w, height))
-        self.canvas.create_text(10, 16, text="拉链法各地址链长", anchor="w", fill=COLOR_TEXT)
+        lengths = [len(bucket.device_ids) for bucket in state.chain.buckets]
+        if lengths != self._chain_lengths:
+            self._chain_lengths = lengths
+            self._max_chain = max(lengths, default=1) or 1
+            self._bar_range = None
+            width = max(480, 50 + len(lengths) * 28)
+            self.canvas.configure(scrollregion=(0, 0, width, 200))
+            self._draw_chart_bars()
+        if not self.canvas.find_withtag("title"):
+            self.canvas.create_text(10, 16, text="拉链法各地址链长", anchor="w", fill=COLOR_TEXT, tags=("title",))
         self.scroll.update_scrollregion()
+
+    def _on_xview(self, first: str, last: str) -> None:
+        self.h_scroll.set(first, last)
+        self._draw_chart_bars()
+
+    def _draw_chart_bars(self) -> None:
+        canvas = self.canvas
+        left = canvas.canvasx(0)
+        first = max(0, int((left - 30) // 28))
+        last = min(len(self._chain_lengths), int((left + canvas.winfo_width() - 30) // 28) + 2)
+        if self._bar_range == (first, last):
+            return
+        self._bar_range = (first, last)
+        canvas.delete("bar")
+        for index in range(first, last):
+            x = 30 + index * 28
+            height = int(self._chain_lengths[index] / self._max_chain * 140)
+            canvas.create_rectangle(x, 170 - height, x + 24, 170, fill=COLOR_NAV_ACTIVE, outline="", tags=("bar",))
+            canvas.create_text(x + 12, 182, text=str(index), fill=COLOR_MUTED, font=("Helvetica", 8), tags=("bar",))
 
 
 class DeviceSystemApp(tk.Tk):
@@ -972,10 +1122,12 @@ class DeviceSystemApp(tk.Tk):
         self._page = "hash"
         self._frames: dict[str, ttk.Frame] = {}
         self._nav_buttons: dict[str, tk.Label] = {}
+        self._comparison: ComparisonState | None = None
+        self._comparison_version: int | None = None
+        self._rendered_versions: dict[str, int] = {}
         self._init_style()
         self._build_chrome()
         self._bind_mousewheel()
-        self.refresh()
 
     def _init_style(self) -> None:
         style = ttk.Style(self)
@@ -1105,19 +1257,31 @@ class DeviceSystemApp(tk.Tk):
     def _scroll_wheel(targets, axis, delta, *, precise=False) -> None:
         if not delta:
             return
+        pixels_per_unit = 2 if precise else 32
+        remaining = delta * pixels_per_unit
         for target in targets:
+            on_manual_scroll = getattr(target, "_on_manual_scroll", None)
+            if on_manual_scroll is not None:
+                on_manual_scroll()
             view = getattr(target, f"{axis}view")
             before = view()
             first, last = before
-            if (delta < 0 and first <= 0) or (delta > 0 and last >= 1):
+            if (remaining < 0 and first <= 0) or (remaining > 0 and last >= 1):
                 continue
             # 画布纵向用像素步进；表格和列表保留按行滚动。
-            amount = delta
             if axis == "y" and isinstance(target, tk.Canvas) and target.winfo_pixels(target.cget("yscrollincrement")) == 1:
-                amount *= 2 if precise else 32
-            view("scroll", amount, "units")
-            if view() != before:
+                offset = target.canvasy(0)
+                view("scroll", remaining, "units")
+                amount_used = int(round(target.canvasy(0) - offset))
+            else:
+                units = (abs(remaining) + pixels_per_unit - 1) // pixels_per_unit
+                view("scroll", units if remaining > 0 else -units, "units")
+                if view() != before:
+                    return
+                continue
+            if abs(amount_used) >= abs(remaining):
                 return
+            remaining -= amount_used
 
     def show_page(self, key: str) -> None:
         if key != "hash":
@@ -1136,10 +1300,24 @@ class DeviceSystemApp(tk.Tk):
         self.refresh()
 
     def refresh(self) -> None:
-        state = self.controller.snapshot()
-        for frame in self._frames.values():
-            if hasattr(frame, "render"):
-                frame.render(state)
+        frame = self._frames[self._page]
+        if self._page in ("devices", "search"):
+            frame.render()
+            return
+        version = self.controller.comparison_version
+        if self._rendered_versions.get(self._page) != version:
+            frame.render(self.comparison_state())
+            self._rendered_versions[self._page] = version
+
+    def comparison_state(self) -> ComparisonState:
+        version = self.controller.comparison_version
+        if self._comparison is None or self._comparison_version != version:
+            self._comparison = self.controller.snapshot()
+            self._comparison_version = version
+        return self._comparison
+
+    def remember_insert_start(self, state: ComparisonState) -> None:
+        self._frames["hash"].remember_insert_start(state)
 
     def sync_operation_device_id(self, device_id: int) -> None:
         """将构建页（及设备管理表单）的操作编号同步为指定值。"""
@@ -1198,7 +1376,9 @@ class DeviceSystemApp(tk.Tk):
     def on_insert(self) -> None:
         try:
             device_id = self._parse_device_id()
+            before = self.comparison_state()
             self.controller.insert(device_id)
+            self.remember_insert_start(before)
             self.refresh()
             self.start_hash_demo()
         except Exception as error:

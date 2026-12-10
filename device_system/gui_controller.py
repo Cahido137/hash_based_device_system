@@ -121,6 +121,9 @@ class DualHashController:
         self._order: list[int] = []
         self._devices: dict[int, Device] = {}
         self._data_version = 0
+        self._comparison_version = 0
+        self._collision_key: tuple[int, str, str, int] | None = None
+        self._collision_counts = (0, 0)
         self._last_key: int | None = None
         self._last_chain_trace: Trace | None = None
         self._last_probe_trace: Trace | None = None
@@ -187,6 +190,11 @@ class DualHashController:
         """设备数据的版本，供检索页判断是否需要重新查询。"""
         return self._data_version
 
+    @property
+    def comparison_version(self) -> int:
+        """双表配置、内容或最近一次操作更新时递增。"""
+        return self._comparison_version
+
     def configure(
         self,
         capacity: int | None = None,
@@ -241,6 +249,7 @@ class DualHashController:
     def _clear_demo(self) -> None:
         self._demo_chain_steps = []
         self._demo_probe_steps = []
+        self._comparison_version += 1
 
     def _capacity_for(self, device_count: int) -> int:
         """在固定容量模式下为 device_count 台设备计算足够的表容量。
@@ -600,6 +609,7 @@ class DualHashController:
         self._demo_probe_steps = self._trace_to_demo_steps(
             op, device_id, self.probe_strategy, capacity_before, capacity_after, probe_trace
         )
+        self._comparison_version += 1
 
     def _trace_to_demo_steps(
         self,
@@ -777,8 +787,11 @@ class DualHashController:
         result = None
         if self._last_found and self._last_key is not None:
             result = self._devices.get(self._last_key)
-        home_extra = self.home_extra_conflict_count()
-        probe_collisions = self.probe_insert_collision_count()
+        collision_key = (self.data_version, self.hash_name, self.probe_strategy, self.capacity)
+        if self._collision_key != collision_key:
+            self._collision_counts = (self.home_extra_conflict_count(), self.probe_insert_collision_count())
+            self._collision_key = collision_key
+        home_extra, probe_collisions = self._collision_counts
         return ComparisonState(
             hash_label=self.hash_label,
             capacity=self.capacity,
