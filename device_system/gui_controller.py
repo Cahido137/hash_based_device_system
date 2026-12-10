@@ -144,6 +144,26 @@ class DualHashController:
         self._last_linear_trace = None
         self._last_found = None
 
+    def _capacity_for(self, device_count: int) -> int:
+        """在固定容量模式下为 device_count 台设备计算足够的表容量。
+
+        启用 grow_at 时仍返回当前容量，插入过程中由散列表自行扩容。
+        """
+        if device_count < 0:
+            raise ValueError("设备数量不能为负")
+        if self.grow_at is not None:
+            return self.capacity
+        capacity = max(self.capacity, 1)
+        while capacity < device_count:
+            capacity *= 2
+        return capacity
+
+    def _sync_capacity_from_tables(self) -> None:
+        """以拉链法实际容量为准同步控制器容量（导入/插入可能触发扩容）。"""
+        self.capacity = self.chain.table.capacity
+        if self.linear.table.capacity != self.capacity:
+            raise RuntimeError("双表容量不一致")
+
     def insert(
         self,
         device_id: int,
@@ -177,6 +197,7 @@ class DualHashController:
             raise
         self._devices[device_id] = device
         self._order.append(device_id)
+        self._sync_capacity_from_tables()
         self._clear_search()
         return device
 
@@ -192,8 +213,16 @@ class DualHashController:
         Raises:
             KeyError: 设备不存在。
         """
-        device = self.chain.delete(device_id)
-        self.linear.delete(device_id)
+        if device_id not in self._devices:
+            raise KeyError(device_id)
+        device = self._devices[device_id]
+        self.chain.delete(device_id)
+        try:
+            self.linear.delete(device_id)
+        except Exception:
+            # 线性表失败时恢复拉链表，避免一侧已删、一侧仍在
+            self.chain.add(device)
+            raise
         del self._devices[device_id]
         self._order.remove(device_id)
         self._clear_search()
@@ -239,6 +268,7 @@ class DualHashController:
         """从 CSV 批量追加设备到两套表。
 
         同编号且字段全等：记入 warnings 并跳过；字段不同：详细报错并整批回滚。
+        固定容量不足以容纳时自动扩容后重建双表，避免「散列表已满」并残留删除标记。
 
         Args:
             path: 带表头的 UTF-8 CSV。
@@ -271,20 +301,24 @@ class DualHashController:
             seen_in_batch[device.id] = device
             to_add.append(device)
 
-        applied: list[int] = []
+        if not to_add:
+            return ImportResult(count=0, warnings=warnings)
+
+        prev_order = list(self._order)
+        prev_devices = dict(self._devices)
+        prev_capacity = self.capacity
         try:
             for device in to_add:
-                self.chain.add(device)
-                self.linear.add(device)
                 self._devices[device.id] = device
                 self._order.append(device.id)
-                applied.append(device.id)
+            capacity = self._capacity_for(len(self._order))
+            self._rebuild_services(capacity)
+            self._sync_capacity_from_tables()
         except Exception:
-            for device_id in reversed(applied):
-                self.chain.delete(device_id)
-                self.linear.delete(device_id)
-                del self._devices[device_id]
-                self._order.remove(device_id)
+            self._order = prev_order
+            self._devices = prev_devices
+            self._rebuild_services(prev_capacity)
+            self.capacity = prev_capacity
             raise
         self._clear_search()
         return ImportResult(count=len(to_add), warnings=warnings)
@@ -308,7 +342,8 @@ class DualHashController:
         self._order = [device.id for device in devices]
         self._devices = {device.id: device for device in devices}
         self._clear_search()
-        self._rebuild_services(self.capacity)
+        self._rebuild_services(self._capacity_for(len(devices)))
+        self._sync_capacity_from_tables()
         return len(devices)
 
     def search(self, **criteria: str) -> list[Device]:
