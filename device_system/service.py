@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from .model import Device, Status
-from .table import HashTable, Trace
+from .table import HashTable, TableFull, Trace
 
 FIELDS = ("id", "name", "region", "device_type", "status")
 INDEX_FIELDS = ("name", "region", "device_type")
@@ -184,6 +184,13 @@ class DeviceService:
         self.table, self.index = candidate.table, candidate.index
         return count
 
+    def _empty_table_for(self, device_count: int) -> HashTable:
+        capacity = self.table.capacity
+        if self.table.grow_at is None:
+            while capacity < device_count:
+                capacity *= 2
+        return self.table.empty_copy(capacity)
+
     def import_csv(self, path: Path) -> ImportResult:
         """批量追加设备；同号同字段记警告并跳过，同号异字段整批回滚。
 
@@ -221,17 +228,14 @@ class DeviceService:
             to_add.append(device)
         if not to_add:
             return ImportResult(count=0, warnings=warnings)
-        capacity = self.table.capacity
-        needed = self.table.size + len(to_add)
-        if self.table.grow_at is None:
-            while capacity < needed:
-                capacity *= 2
-        target = self.table.empty_copy(None if capacity == self.table.capacity else capacity)
+        target = self._empty_table_for(self.table.size + len(to_add))
         count = self.rebuild(target, to_add)
         return ImportResult(count=count, warnings=warnings)
 
     def load(self, path: Path) -> int:
         """使用文件内容完整替换当前数据集。
+
+        开放寻址表空间不足时扩展候选表，全部记录验证成功后才替换当前数据。
 
         Args:
             path: 先前保存的 CSV 路径。
@@ -241,7 +245,11 @@ class DeviceService:
         """
         candidate = DeviceService(self.table.empty_copy())
         for device in read_devices(path):
-            candidate.add(device)
+            try:
+                candidate.add(device)
+            except TableFull:
+                target = candidate._empty_table_for(candidate.table.size + 1)
+                candidate.rebuild(target, (device,))
         self.table, self.index = candidate.table, candidate.index
         return self.table.size
 

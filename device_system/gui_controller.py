@@ -85,6 +85,7 @@ class ComparisonState:
     home_extra_conflicts: int
     probe_insert_collisions: int
     probe_strategy: str
+    data_version: int
     last_result: Device | None = None
     last_success: bool | None = None
 
@@ -119,6 +120,7 @@ class DualHashController:
         self.probe_strategy = probe_strategy
         self._order: list[int] = []
         self._devices: dict[int, Device] = {}
+        self._data_version = 0
         self._last_key: int | None = None
         self._last_chain_trace: Trace | None = None
         self._last_probe_trace: Trace | None = None
@@ -179,6 +181,11 @@ class DualHashController:
     def probe_label(self) -> str:
         """右侧开放寻址策略的中文名称。"""
         return PROBE_LABELS[self.probe_strategy]
+
+    @property
+    def data_version(self) -> int:
+        """设备数据的版本，供检索页判断是否需要重新查询。"""
+        return self._data_version
 
     def configure(
         self,
@@ -292,6 +299,7 @@ class DualHashController:
         self._devices[device_id] = device
         self._order.append(device_id)
         self._sync_capacity_from_tables()
+        self._data_version += 1
         self._clear_search()
         self._set_demo_from_traces(
             "insert",
@@ -327,6 +335,7 @@ class DualHashController:
             raise
         del self._devices[device_id]
         self._order.remove(device_id)
+        self._data_version += 1
         self._clear_search()
         self._clear_demo()
         return device
@@ -355,6 +364,7 @@ class DualHashController:
             self.chain.update(previous)
             raise
         self._devices[device.id] = device
+        self._data_version += 1
         self._clear_search()
         self._clear_demo()
         return previous
@@ -454,6 +464,7 @@ class DualHashController:
         self.chain = chain
         self.probe = probe
         self._sync_capacity_from_tables()
+        self._data_version += 1
         self._clear_search()
         self._clear_demo()
         return ImportResult(count=len(to_add), warnings=warnings)
@@ -519,6 +530,7 @@ class DualHashController:
         self.chain = chain
         self.probe = probe
         self._sync_capacity_from_tables()
+        self._data_version += 1
         self._clear_search()
         self._clear_demo()
         self._remember_csv_baseline(path)
@@ -777,6 +789,7 @@ class DualHashController:
             home_extra_conflicts=home_extra,
             probe_insert_collisions=probe_collisions,
             probe_strategy=self.probe_strategy,
+            data_version=self.data_version,
             last_result=result,
             last_success=self._last_found,
         )

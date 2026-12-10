@@ -781,7 +781,7 @@ class SearchView(ttk.Frame):
         self._mode = "all"
         self._criteria: dict[str, str] = {}
         self._find_key: int | None = None
-        self._data_token: tuple[int, ...] | None = None
+        self._result_version: int | None = None
         for col, (label, var) in enumerate(
             (("名称", self.name_var), ("区域", self.region_var), ("类型", self.type_var))
         ):
@@ -825,7 +825,7 @@ class SearchView(ttk.Frame):
         self._mode = "criteria" if criteria else "all"
         self._criteria = dict(criteria)
         self._find_key = None
-        self._data_token = tuple(d.id for d in self.app.controller.list_devices())
+        self._result_version = self.app.controller.data_version
         self._fill(rows)
         if criteria:
             self.hint.configure(text=f"共 {len(rows)} 条匹配")
@@ -839,7 +839,7 @@ class SearchView(ttk.Frame):
             self._mode = "find_id"
             self._find_key = device_id
             self._criteria = {}
-            self._data_token = tuple(d.id for d in self.app.controller.list_devices())
+            self._result_version = self.app.controller.data_version
             # 命中后同步构建页与设备管理页的操作编号，避免仍删默认 121
             if device is not None:
                 self.app.sync_operation_device(device)
@@ -887,12 +887,9 @@ class SearchView(ttk.Frame):
         self.hint.configure(text="命中 1 条" if rows else "未找到设备")
 
     def render(self, state: ComparisonState) -> None:
-        token = tuple(state.input_ids)
-        if self._data_token != token:
-            self._data_token = token
+        if self._result_version != state.data_version:
             self._apply_mode()
-        elif self._mode == "all":
-            self._apply_mode()
+            self._result_version = state.data_version
         self.scroll.update_scrollregion()
 
 
