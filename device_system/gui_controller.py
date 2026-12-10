@@ -57,7 +57,7 @@ class StrategySnapshot:
     device: Device | None = None
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class DemoStep:
     """逐步演示中的单步（只读回放，不改表）。"""
 
@@ -581,98 +581,70 @@ class DualHashController:
         capacity_before: int,
         capacity_after: int,
     ) -> None:
-        """把 Trace 转为 DemoStep；扩容时追加容量变化说明。"""
         self._demo_chain_steps = self._trace_to_demo_steps(
-            op, device_id, "chain", "拉链法", capacity_before, chain_trace
+            op, device_id, "chain", capacity_before, capacity_after, chain_trace
         )
         self._demo_probe_steps = self._trace_to_demo_steps(
-            op,
-            device_id,
-            self.probe_strategy,
-            self.probe_label,
-            capacity_before,
-            probe_trace,
+            op, device_id, self.probe_strategy, capacity_before, capacity_after, probe_trace
         )
-        if capacity_after != capacity_before:
-            note = f"容量 {capacity_before} → {capacity_after}"
-            self._demo_chain_steps.append(
-                DemoStep(
-                    op=op,
-                    device_id=device_id,
-                    strategy="chain",
-                    capacity=capacity_after,
-                    address=-1,
-                    state="resize",
-                    action="扩容",
-                    note=note,
-                )
-            )
-            self._demo_probe_steps.append(
-                DemoStep(
-                    op=op,
-                    device_id=device_id,
-                    strategy=self.probe_strategy,
-                    capacity=capacity_after,
-                    address=-1,
-                    state="resize",
-                    action="扩容",
-                    note=note,
-                )
-            )
 
     def _trace_to_demo_steps(
         self,
         op: str,
         device_id: int,
         strategy: str,
-        strategy_label: str,
-        capacity: int,
+        capacity_before: int,
+        capacity_after: int,
         trace: Trace,
     ) -> list[DemoStep]:
-        """将一次 Trace 转为可展示的 DemoStep 列表。"""
+        """按实际操作顺序回放计算、访问、扩容与最终结果。"""
         steps: list[DemoStep] = []
-        for index, (address, seen_id, state) in enumerate(trace.steps):
-            if state == "occupied":
-                if op == "find" and seen_id == device_id:
-                    action = "命中"
-                elif op == "find":
-                    action = "比较（未命中）"
+        expression = str(device_id)
+        if self.hash_name == "folding":
+            groups = [expression[max(0, end - 3):end] for end in range(len(expression), 0, -3)]
+            expression = "(" + " + ".join(reversed(groups)) + ")"
+
+        def visit(capacity: int, visits: list[tuple[int, int | None, str]]) -> None:
+            home = visits[0][0]
+            steps.append(DemoStep(op, device_id, strategy, capacity, home, "hash",
+                                  "计算初始地址", f"{expression} mod {capacity} = {home}"))
+            for address, seen_id, state in visits:
+                note = ""
+                if state == "occupied":
+                    note = f"已有设备 {seen_id}"
+                    if op == "find":
+                        action = "命中" if seen_id == device_id else "编号不同，继续查找"
+                    else:
+                        action = "发生冲突，沿链比较" if strategy == "chain" else "发生冲突，继续探测"
+                elif state == "deleted":
+                    action = "遇到删除标记，继续探测"
                 else:
-                    action = "首探占用，继续探测" if index == 0 else "槽位占用，继续探测"
-            elif state == "empty":
-                action = "空槽（停止）" if op == "find" else "空槽（可插入）"
-            elif state == "deleted":
-                action = "删除标记（继续）"
+                    action = "空地址"
+                steps.append(DemoStep(op, device_id, strategy, capacity, address, state, action, note))
+
+        visits = trace.steps
+        if trace.resize_step is not None:
+            visit(capacity_before, visits[:trace.resize_step])
+            steps.append(DemoStep(op, device_id, strategy, capacity_after, -1, "resize",
+                                  "达到阈值，扩容", f"容量 {capacity_before} → {capacity_after}"))
+            for migrated_id, old_address, new_address in trace.migrations:
+                steps.append(DemoStep(op, migrated_id, strategy, capacity_after, new_address,
+                                      "migrate", "重散列迁移", f"地址 {old_address} → {new_address}"))
+            visits = visits[trace.resize_step:]
+
+        visit(capacity_after, visits)
+        last_address, seen_id, state = visits[-1]
+        if op == "insert":
+            if strategy == "chain":
+                address = visits[0][0]
+                action = "插入空桶" if state == "empty" else "接入链尾"
             else:
-                action = state
-            note = f"{strategy_label}"
-            if trace.resize_step is not None and index == trace.resize_step:
-                note = f"{strategy_label}；此后发生扩容重哈希"
-            steps.append(
-                DemoStep(
-                    op=op,
-                    device_id=device_id,
-                    strategy=strategy,
-                    capacity=capacity,
-                    address=address,
-                    state=state,
-                    action=action,
-                    note=note,
-                )
-            )
-        for migrated_id, old_address, new_address in trace.migrations:
-            steps.append(
-                DemoStep(
-                    op=op,
-                    device_id=migrated_id,
-                    strategy=strategy,
-                    capacity=capacity,
-                    address=new_address,
-                    state="migrate",
-                    action="迁移",
-                    note=f"{old_address} → {new_address}",
-                )
-            )
+                deleted = next((addr for addr, _, slot in visits if slot == "deleted"), None)
+                address = last_address if deleted is None else deleted
+                action = "写入空槽" if deleted is None else "复用删除槽并写入"
+            steps.append(DemoStep(op, device_id, strategy, capacity_after, address, "inserted", action))
+        elif seen_id != device_id:
+            steps.append(DemoStep(op, device_id, strategy, capacity_after, last_address, "miss", "未找到设备"))
         return steps
 
     def _chain_buckets(self, highlight: Trace | None) -> list[BucketView]:

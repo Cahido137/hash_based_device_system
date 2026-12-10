@@ -13,6 +13,7 @@ from .config import HASH_FUNCTIONS
 from .gui_controller import (
     STATUS_LABELS,
     ComparisonState,
+    DemoStep,
     DualHashController,
     PROBE_LABELS,
     PROBE_STRATEGIES,
@@ -63,20 +64,17 @@ def wheel_delta(event) -> int:
     return -raw
 
 
-def resolve_wheel_target(widget):
-    """自命中控件向上查找滚轮目标；Treeview 交还默认行为。"""
-    current = widget
-    while current is not None:
-        try:
-            if current.winfo_class() == "Treeview":
-                return None
-        except tk.TclError:
-            return None
-        target = getattr(current, "_wheel_target", None)
-        if target is not None:
-            return target
-        current = getattr(current, "master", None)
-    return None
+def wheel_targets(widget):
+    """按从内到外的顺序查找表格、列表和页面画布。"""
+    seen = set()
+    while widget is not None:
+        target = widget if isinstance(widget, (tk.Listbox, ttk.Treeview)) else getattr(
+            widget, "_wheel_target", None
+        )
+        if target is not None and target not in seen:
+            seen.add(target)
+            yield target
+        widget = widget.master
 
 
 class ScrollableFrame(ttk.Frame):
@@ -84,7 +82,7 @@ class ScrollableFrame(ttk.Frame):
 
     def __init__(self, master, background: str = COLOR_BG, **kwargs):
         super().__init__(master, **kwargs)
-        self.canvas = tk.Canvas(self, highlightthickness=0, bg=background, bd=0)
+        self.canvas = tk.Canvas(self, highlightthickness=0, bg=background, bd=0, yscrollincrement=1)
         self.v_scroll = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
         self.canvas.configure(yscrollcommand=self.v_scroll.set)
         self.v_scroll.pack(side="right", fill="y")
@@ -117,6 +115,9 @@ class HashBuildView(ttk.Frame):
     def __init__(self, master, app: "DeviceSystemApp"):
         super().__init__(master, style="Content.TFrame")
         self.app = app
+        self._demo_steps: tuple[list[DemoStep], list[DemoStep]] = ([], [])
+        self._demo_index = 0
+        self._demo_timer: str | None = None
         self.scroll = ScrollableFrame(self)
         self.scroll.pack(fill="both", expand=True)
         self._build()
@@ -172,6 +173,7 @@ class HashBuildView(ttk.Frame):
             ("删除", "Outline.TButton", self.app.on_delete),
             ("批量导入", "Outline.TButton", self.app.on_import),
             ("应用配置", "Outline.TButton", self.app.apply_hash_config),
+            ("查看动画", "Outline.TButton", self.show_demo),
         )
         for index, (label, style_name, command) in enumerate(buttons):
             ttk.Button(btn_row, text=label, style=style_name, command=command).grid(
@@ -247,32 +249,55 @@ class HashBuildView(ttk.Frame):
             style="Muted.TLabel",
         ).pack(anchor="w", pady=(12, 0))
 
-        # 逐步演示（只读 Trace 回放）
-        demo = ttk.Frame(root, style="Card.TFrame", padding=12)
-        demo.pack(fill="x", padx=16, pady=(0, 16))
-        demo_head = ttk.Frame(demo, style="Card.TFrame")
+        self.demo_panel = ttk.Frame(root, style="Card.TFrame", padding=12)
+        self.demo_panel.pack(fill="x", padx=16, pady=(0, 16))
+        demo_head = ttk.Frame(self.demo_panel, style="Card.TFrame")
         demo_head.pack(fill="x")
-        ttk.Label(demo_head, text="逐步演示（最近查找/插入）", style="CardTitle.TLabel").pack(
-            side="left"
+        ttk.Label(demo_head, text="操作动画", style="CardTitle.TLabel").pack(side="left")
+        self.demo_progress = tk.StringVar()
+        ttk.Label(demo_head, textvariable=self.demo_progress, style="FieldLabel.TLabel").pack(
+            side="left", padx=12
         )
-        ttk.Button(
-            demo_head, text="刷新步骤", style="Outline.TButton", command=self.refresh_demo_steps
-        ).pack(side="right")
-        demo_body = ttk.Frame(demo, style="Card.TFrame")
+
+        controls = ttk.Frame(self.demo_panel, style="Card.TFrame")
+        controls.pack(fill="x", pady=(8, 0))
+        self.demo_reset = ttk.Button(controls, text="回到开头", command=lambda: self.seek_demo(0))
+        self.demo_previous = ttk.Button(
+            controls, text="上一步", command=lambda: self.seek_demo(self._demo_index - 1)
+        )
+        self.demo_play = ttk.Button(controls, text="播放", command=self.toggle_demo)
+        self.demo_next = ttk.Button(
+            controls, text="下一步", command=lambda: self.seek_demo(self._demo_index + 1)
+        )
+        for button in (self.demo_reset, self.demo_previous, self.demo_play, self.demo_next):
+            button.pack(side="left", padx=(0, 4))
+
+        demo_body = ttk.Frame(self.demo_panel, style="Card.TFrame")
         demo_body.pack(fill="both", expand=True, pady=(8, 0))
-        demo_body.columnconfigure(0, weight=1)
-        demo_body.columnconfigure(1, weight=1)
+        for column in range(2):
+            demo_body.columnconfigure(column, weight=1, uniform="demo")
         ttk.Label(demo_body, text="拉链法", style="FieldLabel.TLabel").grid(row=0, column=0, sticky="w")
         self.demo_probe_title = ttk.Label(demo_body, text="开放寻址", style="FieldLabel.TLabel")
-        self.demo_probe_title.grid(row=0, column=1, sticky="w", padx=(8, 0))
-        self.demo_chain_list = tk.Listbox(
-            demo_body, height=6, font=("PingFang SC", 10), activestyle="none"
-        )
-        self.demo_chain_list.grid(row=1, column=0, sticky="nsew", padx=(0, 8))
-        self.demo_probe_list = tk.Listbox(
-            demo_body, height=6, font=("PingFang SC", 10), activestyle="none"
-        )
-        self.demo_probe_list.grid(row=1, column=1, sticky="nsew", padx=(8, 0))
+        self.demo_probe_title.grid(row=0, column=1, sticky="w")
+
+        self.demo_cards = []
+        self.demo_paths = []
+        step_lists = []
+        for column in range(2):
+            card = tk.Label(demo_body, height=3, width=1, anchor="w", justify="left",
+                            padx=10, bg=COLOR_BG, fg=COLOR_TEXT)
+            card.grid(row=1, column=column, sticky="ew", padx=4, pady=(4, 8))
+            card.bind("<Configure>", lambda event: event.widget.configure(wraplength=max(1, event.width - 20)))
+            self.demo_cards.append(card)
+            path = tk.Canvas(demo_body, height=44, width=1, highlightthickness=0, bg=COLOR_CARD)
+            path.grid(row=2, column=column, sticky="ew", padx=4, pady=(0, 4))
+            path.bind("<Configure>", lambda event, side=column: self._render_demo_path(side))
+            self.demo_paths.append(path)
+            steps = tk.Listbox(demo_body, height=5, width=1, activestyle="none", exportselection=False)
+            steps.grid(row=3, column=column, sticky="nsew", padx=4)
+            steps.bind("<<ListboxSelect>>", self._select_demo_step)
+            step_lists.append(steps)
+        self.demo_chain_list, self.demo_probe_list = step_lists
 
     def _metric(self, parent, title: str, variable: tk.StringVar, color: str) -> ttk.Frame:
         box = ttk.Frame(parent, style="Card.TFrame")
@@ -296,31 +321,146 @@ class HashBuildView(ttk.Frame):
         ids = "、".join(str(i) for i in state.input_ids) if state.input_ids else "（空）"
         self.input_label.configure(text=f"输入数据：{ids}")
 
+    def show_demo(self) -> None:
+        self.update_idletasks()
+        canvas = self.scroll.canvas
+        bounds = canvas.bbox("all")
+        if bounds:
+            canvas.yview_moveto(self.demo_panel.winfo_y() / max(1, bounds[3] - bounds[1]))
+
+    @staticmethod
+    def _format_demo_step(step: DemoStep) -> str:
+        address = f"  地址={step.address}" if step.address >= 0 else ""
+        note = f" · {step.note}" if step.note else ""
+        return f"设备 {step.device_id}  容量={step.capacity}{address}  {step.action}{note}"
+
     def refresh_demo_steps(self) -> None:
-        """从控制器只读回放最近查找/插入步骤。"""
-        chain_steps, probe_steps = self.app.controller.last_demo_steps()
-        self.demo_chain_list.delete(0, "end")
-        self.demo_probe_list.delete(0, "end")
-        probe_name = PROBE_LABELS.get(self.app.controller.probe_strategy, "开放寻址")
-        self.demo_probe_title.configure(text=probe_name)
+        steps = self.app.controller.last_demo_steps()
+        self.demo_probe_title.configure(text=self.app.controller.probe_label)
+        previous = self._demo_steps[0]
+        if (steps[0][0] if steps[0] else None) is not (previous[0] if previous else None):
+            self.pause_demo()
+            self._demo_steps = steps
+            self._demo_index = 0
+            for history, side in zip((self.demo_chain_list, self.demo_probe_list), steps):
+                history.delete(0, "end")
+                if side:
+                    history.insert("end", *(self._format_demo_step(step) for step in side))
+        self._render_demo_frame()
 
-        def format_step(step) -> str:
-            if step.state == "resize":
-                return f"[{step.op}] 扩容 {step.note}"
-            if step.state == "migrate":
-                return f"[{step.op}] 迁移 id={step.device_id} {step.note}"
-            return (
-                f"[{step.op}] id={step.device_id} 容量={step.capacity} "
-                f"地址={step.address} 状态={step.state} → {step.action}"
+    @staticmethod
+    def _demo_color(step: DemoStep) -> str:
+        if step.action == "命中":
+            return COLOR_GREEN_SOFT
+        return {
+            "hash": "#E5EFFB", "occupied": "#FFF3E0", "deleted": "#ECEFF1",
+            "resize": "#EEE8FA", "migrate": "#EEE8FA", "inserted": COLOR_GREEN_SOFT, "miss": "#FCE8E6",
+        }.get(step.state, COLOR_BG)
+
+    def _render_demo_path(self, side: int) -> None:
+        canvas = self.demo_paths[side]
+        canvas.delete("all")
+        steps = self._demo_steps[side]
+        end = min(self._demo_index, len(steps) - 1)
+        cell_width = (canvas.winfo_width() - 36) / 3
+        if end < 0 or cell_width < 24:
+            return
+        labels = {
+            "hash": "初始地址", "occupied": "比较", "empty": "空地址", "deleted": "删除标记",
+            "resize": "扩容", "migrate": "迁移", "inserted": "写入", "miss": "未命中",
+        }
+        for column, step_index in enumerate(range(max(0, end - 2), end + 1)):
+            step = steps[step_index]
+            x = 2 + column * (cell_width + 16)
+            if column:
+                canvas.create_line(x - 14, 22, x - 3, 22, arrow="last", fill=COLOR_MUTED)
+            active = step_index == end
+            canvas.create_rectangle(
+                x, 3, x + cell_width, 41, fill=self._demo_color(step),
+                outline=COLOR_PRIMARY_BTN if active else COLOR_BORDER,
+                width=2 if active else 1, tags=("current",) if active else (),
             )
+            title = "命中" if step.action == "命中" else labels[step.state]
+            value = str(step.address) if step.address >= 0 else str(step.capacity)
+            canvas.create_text(x + cell_width / 2, 22, text=f"{title}\n{value}", justify="center")
 
-        for step in chain_steps:
-            self.demo_chain_list.insert("end", format_step(step))
-        for step in probe_steps:
-            self.demo_probe_list.insert("end", format_step(step))
-        if not chain_steps and not probe_steps:
-            self.demo_chain_list.insert("end", "（暂无步骤，请先查找或插入）")
-            self.demo_probe_list.insert("end", "（暂无步骤，请先查找或插入）")
+    def _render_demo_frame(self) -> None:
+        index = self._demo_index
+        total = max(map(len, self._demo_steps))
+        if total:
+            operation = "查找" if self._demo_steps[0][0].op == "find" else "插入"
+            self.demo_progress.set(f"{operation} · 第 {index + 1} / {total} 步")
+        else:
+            self.demo_progress.set("查找或插入设备后可播放")
+        advanced = "normal" if index < total - 1 else "disabled"
+        previous = "normal" if index > 0 else "disabled"
+        self.demo_previous.configure(state=previous)
+        self.demo_reset.configure(state=previous)
+        self.demo_next.configure(state=advanced)
+        self.demo_play.configure(
+            state="normal" if total > 1 else "disabled",
+            text="暂停" if self._demo_timer is not None else "播放",
+        )
+
+        for side, (card, history, steps) in enumerate(zip(
+            self.demo_cards, (self.demo_chain_list, self.demo_probe_list), self._demo_steps
+        )):
+            self._render_demo_path(side)
+            history.selection_clear(0, "end")
+            if not steps:
+                card.configure(text="等待操作", bg=COLOR_BG)
+                continue
+            current = min(index, len(steps) - 1)
+            step = steps[current]
+            history.selection_set(current)
+            history.see(current)
+            done = "已完成  ·  " if index >= len(steps) else ""
+            detail = f"设备 {step.device_id} · 容量 {step.capacity}"
+            if step.address >= 0:
+                detail += f" · 地址 {step.address}"
+            if step.note:
+                detail += f" · {step.note}"
+            card.configure(text=f"{done}{step.action}\n{detail}", bg=self._demo_color(step))
+
+    def _select_demo_step(self, event) -> None:
+        selection = event.widget.curselection()
+        if selection:
+            self.seek_demo(selection[0])
+
+    def seek_demo(self, index: int) -> None:
+        self.pause_demo()
+        total = max(map(len, self._demo_steps))
+        self._demo_index = min(max(0, index), max(0, total - 1))
+        self._render_demo_frame()
+
+    def toggle_demo(self) -> None:
+        if self._demo_timer is not None:
+            self.pause_demo()
+            self._render_demo_frame()
+            return
+        total = max(map(len, self._demo_steps))
+        if total < 2:
+            return
+        if self._demo_index == total - 1:
+            self._demo_index = 0
+        self._demo_timer = self.after(650, self._advance_demo)
+        self._render_demo_frame()
+
+    def _advance_demo(self) -> None:
+        self._demo_timer = None
+        self._demo_index += 1
+        if self._demo_index < max(map(len, self._demo_steps)) - 1:
+            self._demo_timer = self.after(650, self._advance_demo)
+        self._render_demo_frame()
+
+    def pause_demo(self) -> None:
+        if self._demo_timer is not None:
+            self.after_cancel(self._demo_timer)
+            self._demo_timer = None
+
+    def destroy(self) -> None:
+        self.pause_demo()
+        super().destroy()
 
     def render(self, state: ComparisonState) -> None:
         self.sync_controls(state)
@@ -396,6 +536,7 @@ class StrategyCard(ttk.Frame):
             bg=COLOR_CARD,
             highlightthickness=0,
             height=TABLE_VIEWPORT_HEIGHT,
+            yscrollincrement=1,
         )
         self.v_scroll = ttk.Scrollbar(body, orient="vertical", command=self.canvas.yview)
         self.h_scroll = ttk.Scrollbar(body, orient="horizontal", command=self.canvas.xview)
@@ -840,7 +981,7 @@ class DeviceSystemApp(tk.Tk):
         self._nav_buttons: dict[str, tk.Label] = {}
         self._init_style()
         self._build_chrome()
-        self._bind_global_mousewheel()
+        self._bind_mousewheel()
         self.refresh()
 
     def _init_style(self) -> None:
@@ -927,46 +1068,67 @@ class DeviceSystemApp(tk.Tk):
         self._frames["perf"] = PerfView(content, self)
         self.show_page("hash")
 
-    def _bind_global_mousewheel(self) -> None:
-        """全局单一滚轮处理器，按指针位置路由到页面或散列表画布。"""
-        self.bind_all("<MouseWheel>", self._on_global_mousewheel, add="+")
-        self.bind_all("<Shift-MouseWheel>", self._on_global_shift_mousewheel, add="+")
-        self.bind_all("<Button-4>", self._on_global_mousewheel, add="+")
-        self.bind_all("<Button-5>", self._on_global_mousewheel, add="+")
+    def _bind_mousewheel(self) -> None:
+        # 在控件类绑定之前处理滚轮，让到边界的内层控件把滚动交给整页。
+        tag = "DeviceSystemWheel"
+        widgets = [self]
+        while widgets:
+            widget = widgets.pop()
+            widget.bindtags((tag, *widget.bindtags()))
+            widgets.extend(widget.winfo_children())
 
-    def _on_global_mousewheel(self, event) -> str | None:
-        target = self._wheel_target_at(event)
-        if target is None:
-            return None
-        delta = wheel_delta(event)
-        if not delta:
-            return None
-        target.yview_scroll(delta, "units")
-        return "break"
+        self.bind_class(tag, "<MouseWheel>", self._on_mousewheel)
+        self.bind_class(tag, "<Shift-MouseWheel>", lambda event: self._on_mousewheel(event, axis="x"))
+        self.bind_class(tag, "<Button-4>", self._on_mousewheel)
+        self.bind_class(tag, "<Button-5>", self._on_mousewheel)
+        # Tk 9 的触控板会发送独立事件。旧版 Tk 仍使用上面的滚轮绑定。
+        if self.tk.call("info", "commands", "::tk::PreciseScrollDeltas"):
+            self.bind_class(tag, "<TouchpadScroll>", self._on_touchpad_scroll)
 
-    def _on_global_shift_mousewheel(self, event) -> str | None:
-        target = self._wheel_target_at(event)
-        if target is None:
-            return None
-        delta = wheel_delta(event)
-        if not delta:
-            return None
-        # 仅当目标支持横向滚动时生效
-        if hasattr(target, "xview_scroll"):
-            target.xview_scroll(delta, "units")
+    def _on_mousewheel(self, event, axis="y") -> str | None:
+        widget = self._wheel_widget(event)
+        if isinstance(widget, ttk.Scrollbar) and widget.cget("orient") == "horizontal":
+            axis = "x"
+        targets = tuple(wheel_targets(widget))
+        if targets:
+            self._scroll_wheel(targets, axis, wheel_delta(event))
             return "break"
         return None
 
-    def _wheel_target_at(self, event):
-        try:
-            widget = self.winfo_containing(event.x_root, event.y_root)
-        except tk.TclError:
-            return None
-        if widget is None:
-            return None
-        return resolve_wheel_target(widget)
+    def _on_touchpad_scroll(self, event) -> str | None:
+        widget = self._wheel_widget(event)
+        dx, dy = self.tk.call("::tk::PreciseScrollDeltas", event.delta)
+        targets = tuple(wheel_targets(widget))
+        if targets:
+            self._scroll_wheel(targets, "x", -int(dx), precise=True)
+            self._scroll_wheel(targets, "y", -int(dy), precise=True)
+            return "break"
+        return None
+
+    def _wheel_widget(self, event):
+        return self.winfo_containing(event.x_root, event.y_root) or event.widget
+
+    @staticmethod
+    def _scroll_wheel(targets, axis, delta, *, precise=False) -> None:
+        if not delta:
+            return
+        for target in targets:
+            view = getattr(target, f"{axis}view")
+            before = view()
+            first, last = before
+            if (delta < 0 and first <= 0) or (delta > 0 and last >= 1):
+                continue
+            # 画布纵向用像素步进；表格和列表保留按行滚动。
+            amount = delta
+            if axis == "y" and isinstance(target, tk.Canvas) and target.winfo_pixels(target.cget("yscrollincrement")) == 1:
+                amount *= 2 if precise else 32
+            view("scroll", amount, "units")
+            if view() != before:
+                return
 
     def show_page(self, key: str) -> None:
+        if key != "hash":
+            self._frames["hash"].pause_demo()
         self._page = key
         for name, frame in self._frames.items():
             if name == key:

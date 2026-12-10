@@ -302,7 +302,7 @@ def test_scrollable_frame_and_page_wheel_targets():
         HashBuildView,
         ScrollableFrame,
         StrategyCard,
-        resolve_wheel_target,
+        wheel_targets,
         wheel_delta,
     )
     from device_system.gui_controller import DualHashController
@@ -332,13 +332,13 @@ def test_scrollable_frame_and_page_wheel_targets():
         assert not hasattr(card, "_activate_mousewheel")
         assert not hasattr(card, "_deactivate_mousewheel")
 
-        assert resolve_wheel_target(card.canvas) is card.canvas
-        assert resolve_wheel_target(card.v_scroll) is card.canvas
-        assert resolve_wheel_target(inner_label) is frame.canvas
+        assert next(wheel_targets(card.canvas)) is card.canvas
+        assert next(wheel_targets(card.v_scroll)) is card.canvas
+        assert next(wheel_targets(inner_label)) is frame.canvas
 
         tree = ttk.Treeview(frame.inner)
         tree.pack()
-        assert resolve_wheel_target(tree) is None
+        assert list(wheel_targets(tree)) == [tree, frame.canvas]
 
         hash_page = app._frames["hash"]
         assert isinstance(hash_page, HashBuildView)
@@ -366,7 +366,7 @@ def test_global_wheel_routing_prefers_strategy_canvas():
     pytest.importorskip("tkinter")
     import tkinter as tk
 
-    from device_system.gui import DeviceSystemApp, resolve_wheel_target
+    from device_system.gui import DeviceSystemApp, wheel_targets
     from device_system.gui_controller import DualHashController
 
     app = DeviceSystemApp(DualHashController(capacity=8, hash_name="remainder"))
@@ -375,12 +375,12 @@ def test_global_wheel_routing_prefers_strategy_canvas():
         page = app._frames["hash"]
         chain = page.chain_card.canvas
         page_canvas = page.scroll.canvas
-        assert resolve_wheel_target(chain) is chain
-        assert resolve_wheel_target(page.chain_card.h_scroll) is chain
+        assert list(wheel_targets(chain)) == [chain, page_canvas]
+        assert list(wheel_targets(page.chain_card.h_scroll)) == [chain, page_canvas]
         # 页面空白区（scroll canvas 自身）滚整页
-        assert resolve_wheel_target(page_canvas) is page_canvas
-        # 命中检索结果 Treeview 时不接管
-        assert resolve_wheel_target(page.result_tree) is None
+        assert list(wheel_targets(page_canvas)) == [page_canvas]
+        # 结果表可以滚动时优先滚动自身。
+        assert list(wheel_targets(page.result_tree)) == [page.result_tree, page_canvas]
     finally:
         app.destroy()
 
@@ -699,3 +699,114 @@ def test_gui_probe_strategy_combo_and_demo_panel(controller: DualHashController)
     finally:
         app.destroy()
 
+
+
+def test_demo_uses_actual_capacity_and_reuses_first_deleted_slot():
+    growing = DualHashController(capacity=4, hash_name="folding", grow_at=0.75)
+    for key in (1001, 2000, 1005):
+        growing.insert(key)
+    for side in growing.last_demo_steps():
+        assert side[0].state == "hash"
+        assert side[0].note == "(1 + 005) mod 4 = 2"
+        resize = next(i for i, step in enumerate(side) if step.state == "resize")
+        assert [step.state for step in side[resize:resize + 4]] == ["resize", "migrate", "migrate", "hash"]
+        assert {step.capacity for step in side[:resize]} == {4}
+        assert {step.capacity for step in side[resize:]} == {8}
+        assert side[-1].state == "inserted" and side[-1].address == 6
+
+    fixed = DualHashController(capacity=4)
+    fixed.insert(0)
+    fixed.insert(4)
+    fixed.delete(0)
+    fixed.insert(8)
+    chain, probe = fixed.last_demo_steps()
+    assert [step.state for step in probe] == ["hash", "deleted", "occupied", "empty", "inserted"]
+    assert probe[-1].address == 0
+    assert chain[-1].action == "接入链尾"
+    fixed.find(12)
+    assert all(side[-1].state == "miss" for side in fixed.last_demo_steps())
+
+
+def test_demo_controls_advance_and_cancel_without_mutating_tables(controller, monkeypatch):
+    pytest.importorskip("tkinter")
+    from device_system.gui import DeviceSystemApp
+
+    app = DeviceSystemApp(controller)
+    try:
+        page = app._frames["hash"]
+        for key in (101, 111, 121):
+            controller.insert(key)
+        controller.find(121)
+        app.refresh()
+        before = controller.list_devices()
+        assert page.demo_chain_list.curselection() == (0,)
+        page.demo_next.invoke()
+        assert "已有设备 101" in page.demo_cards[0].cget("text")
+        page.demo_previous.invoke()
+        assert "计算初始地址" in page.demo_cards[0].cget("text")
+
+        scheduled = {}
+        def schedule(_delay, callback):
+            token = str(len(scheduled))
+            scheduled[token] = callback
+            return token
+
+        monkeypatch.setattr(page, "after", schedule)
+        monkeypatch.setattr(page, "after_cancel", scheduled.pop)
+        page.demo_play.invoke()
+        assert page.demo_play.cget("text") == "暂停"
+        scheduled.pop(page._demo_timer)()
+        assert page.demo_probe_list.curselection() == (1,)
+        page.demo_play.invoke()
+        assert not scheduled
+        page.demo_play.invoke()
+        app.show_page("devices")
+        assert not scheduled
+        app.show_page("hash")
+        assert page.demo_chain_list.curselection() == (1,)
+        page.demo_reset.invoke()
+        assert page.demo_chain_list.curselection() == (0,)
+        assert controller.list_devices() == before
+        page.demo_play.invoke()
+        controller.find(111)
+        app.refresh()
+        assert not scheduled and "设备 111" in page.demo_cards[0].cget("text")
+    finally:
+        app.destroy()
+
+
+def test_wheel_events_over_content_and_nested_canvas():
+    pytest.importorskip("tkinter")
+    from device_system.gui import DeviceSystemApp
+
+    app = DeviceSystemApp(DualHashController(capacity=20))
+    try:
+        app.geometry("1000x640")
+        app.update()
+        page = app._frames["hash"]
+        outer = page.scroll.canvas
+        inner = page.chain_card.canvas
+
+        def wheel(widget, sequence="<MouseWheel>", delta=-120):
+            widget.event_generate(sequence, rootx=widget.winfo_rootx() + 8,
+                                  rooty=widget.winfo_rooty() + 8, delta=delta)
+            app.update()
+
+        wheel(page.input_label)
+        assert outer.yview()[0] > 0
+        outer.yview_moveto(0)
+        app.update()
+        wheel(inner)
+        assert inner.yview()[0] > 0 and outer.yview()[0] == 0
+        inner.yview_moveto(1)
+        app.update()
+        wheel(inner)
+        assert outer.yview()[0] > 0
+
+        outer.yview_moveto(0)
+        app.update()
+        if app.tk.call("info", "commands", "::tk::PreciseScrollDeltas"):
+            wheel(page.input_label, "<TouchpadScroll>", 65535)  # dy=-1
+            assert outer.yview()[0] > 0
+    finally:
+        app.destroy()
