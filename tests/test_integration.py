@@ -67,6 +67,24 @@ def test_failed_import_or_load_keeps_original(tmp_path, strategy):
     assert store.find(1) is None
 
 
+def test_duplicate_after_load_growth_keeps_original(tmp_path):
+    service = DeviceService(make_table("quadratic", "remainder", 2))
+    service.add(device(99))
+    original = service.table
+    path = tmp_path / "duplicate-after-growth.csv"
+    path.write_text(
+        "id,name,region,device_type,status\n"
+        "1,a,r,t,online\n2,b,r,t,online\n3,c,r,t,online\n1,a,r,t,online\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="重复"):
+        service.load(path)
+    assert service.table is original
+    assert service.search(region="南", device_type="电表") == [device(99)]
+    assert service.search(region="r") == []
+
+
 def test_import_identical_duplicate_warns_and_succeeds(tmp_path):
     store = DeviceService(make_table("chain", "remainder", 8))
     store.add(device(2))

@@ -528,6 +528,42 @@ def test_search_zero_match_not_refilled_as_all(controller: DualHashController):
         app.destroy()
 
 
+@pytest.mark.parametrize(("name_filter", "matched_names"), [
+    ("旧名", []),
+    ("新名", ["新名"]),
+    ("", ["新名"]),
+])
+def test_active_search_refreshes_when_device_renamed(controller, name_filter, matched_names):
+    pytest.importorskip("tkinter")
+    from device_system.gui import DeviceSystemApp
+
+    device = controller.insert(101, name="旧名", region="东")
+    controller.insert(102, name="无关设备", region="西")
+    app = DeviceSystemApp(controller)
+    app.withdraw()
+    try:
+        app.show_page("search")
+        search = app._frames["search"]
+        search.name_var.set(name_filter)
+        search.region_var.set("东")
+        search._search()
+        assert len(search.tree.get_children()) == (0 if name_filter == "新名" else 1)
+
+        app.show_page("devices")
+        app.sync_operation_device(device)
+        manage = app._frames["devices"]
+        manage.vars["name"].set("新名")
+        manage._update()
+        app.show_page("search")
+
+        assert search.name_var.get() == name_filter
+        assert [search.tree.item(item, "values")[1]
+                for item in search.tree.get_children()] == matched_names
+        assert search.hint.cget("text") == f"共 {len(matched_names)} 条匹配"
+    finally:
+        app.destroy()
+
+
 def test_action_buttons_visible_at_narrow_widths(controller: DualHashController):
     """980 与 1180 宽度下构建页/设备管理页关键按钮几何右缘不超过窗口。"""
     pytest.importorskip("tkinter")
