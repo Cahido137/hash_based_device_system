@@ -1254,6 +1254,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--capacity", type=int, default=10)
     parser.add_argument("--hash", choices=list(HASH_FUNCTIONS), default="remainder")
     parser.add_argument("--grow-at", type=float, default=None)
+    parser.add_argument("--smoke-test", action="store_true", help=argparse.SUPPRESS)
     return parser
 
 
@@ -1269,6 +1270,14 @@ def main(argv: list[str] | None = None) -> int:
     options = build_parser().parse_args(argv)
     controller = DualHashController(options.capacity, options.hash, options.grow_at)
     app = DeviceSystemApp(controller)
+    if options.smoke_test:
+        try:
+            app.update()
+            if not app.winfo_viewable():
+                raise RuntimeError("Tk 窗口未能显示")
+        finally:
+            app.destroy()
+        return 0
     app.mainloop()
     return 0
 

@@ -3,7 +3,7 @@
 Hash-based IoT Device Lookup System
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue?logo=python&logoColor=white)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/tests-92%20passed-brightgreen)](./tests)
+[![CI](https://github.com/Cahido137/hash_based_device_system/actions/workflows/release.yml/badge.svg?branch=main)](https://github.com/Cahido137/hash_based_device_system/actions/workflows/release.yml)
 [![pytest](https://img.shields.io/badge/pytest-8.x-yellow?logo=pytest)](https://docs.pytest.org/)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey)](#快速开始)
 [![GUI](https://img.shields.io/badge/GUI-Tkinter-orange)](#图形界面要点)
@@ -84,14 +84,17 @@ REPL 命令包括 `help`、`add`、`find`、`delete`、`import_csv`、`load`、`
 
 ### 发布
 
-阶段版本会打 `v*` tag，GitHub Actions 自动打 Windows / macOS 包：
-https://github.com/Cahido137/hash_based_device_system/releases
+从 [GitHub Releases](https://github.com/Cahido137/hash_based_device_system/releases) 下载对应平台的安装包和 `SHA256SUMS.txt`。
+
+- Windows x64 运行 `windows-x64.exe` 安装包，安装后可从开始菜单启动。
+- Apple 芯片 Mac 打开 `macos-arm64.dmg`，将应用拖入 Applications。
+
+GitHub Actions 在 PR 和 `main` 上运行完整测试及安装后启动检查。推送 `vMAJOR.MINOR.PATCH` 标签后，工作流从该标签构建两端安装包，并在两端启动检查通过后发布。Windows 安装包未添加 Authenticode 签名，macOS 应用使用临时签名且未经 Apple 公证。
 
 ## 测试
 
 ```bash
 python -m pytest -q
-# 预期：92 passed
 ```
 
 ### 性能实验
