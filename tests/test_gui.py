@@ -147,8 +147,8 @@ def test_gui_smoke_builds_window(controller: DualHashController):
         app.show_page("search")
         app.show_page("perf")
         app.show_page("hash")
-        # 设计稿关键控件存在
-        assert app._frames["hash"].device_id_var.get()
+        # 设计稿关键控件存在；设备编号默认可为空，查找同步后再填
+        assert hasattr(app._frames["hash"], "device_id_var")
         assert "拉链法" in str(app._frames["hash"].chain_card.footer.cget("text") or "") or True
         assert app._frames["hash"].chain_card.footer.cget("text").startswith("查找次数")
         assert app._frames["hash"].linear_card.footer.cget("text").startswith("查找次数")
@@ -383,3 +383,197 @@ def test_global_wheel_routing_prefers_strategy_canvas():
         assert resolve_wheel_target(page.result_tree) is None
     finally:
         app.destroy()
+
+def test_configure_shrink_failure_keeps_both_tables_and_export(
+    controller: DualHashController, tmp_path: Path
+):
+    """缩容迁移失败时双表、列表与导出必须与失败前一致。"""
+    for device_id in (12, 22, 32, 42):
+        controller.insert(device_id)
+    before_ids = [d.id for d in controller.list_devices()]
+    before_cap = controller.capacity
+    before_hash = controller.hash_name
+    from device_system.table import TableFull
+
+    with pytest.raises(TableFull, match="已满"):
+        controller.configure(capacity=2, hash_name="folding", grow_at=None)
+    assert [d.id for d in controller.list_devices()] == before_ids
+    assert controller.capacity == before_cap
+    assert controller.hash_name == before_hash
+    assert sorted(d.id for _, d in controller.chain.table.entries()) == before_ids
+    assert sorted(d.id for _, d in controller.linear.table.entries()) == before_ids
+    path = tmp_path / "export.csv"
+    controller.save_csv(path)
+    lines = path.read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 1 + len(before_ids)
+
+
+def test_update_rolls_back_chain_if_linear_fails(
+    controller: DualHashController, monkeypatch: pytest.MonkeyPatch
+):
+    controller.insert(1, name="原名", region="东", device_type="环境监测", status="online")
+    updated = Device(1, "新名", "西", "安防", Status.offline)
+
+    def boom(device, trace=None):
+        raise KeyError(device.id)
+
+    monkeypatch.setattr(controller.linear, "update", boom)
+    with pytest.raises(KeyError):
+        controller.update(updated)
+    assert controller.chain.find(1).name == "原名"
+    assert controller.linear.find(1).name == "原名"
+    assert controller.list_devices()[0].name == "原名"
+
+
+def test_find_compares_full_device_fields(controller: DualHashController, monkeypatch: pytest.MonkeyPatch):
+    controller.insert(5, name="A", region="北", device_type="温", status="online")
+    mismatched = Device(5, "B", "南", "门", Status.offline)
+    monkeypatch.setattr(controller.linear, "find", lambda key, trace=None: mismatched)
+    with pytest.raises(RuntimeError, match="不一致"):
+        controller.find(5)
+
+
+def test_load_csv_duplicate_keeps_original(controller: DualHashController, tmp_path: Path):
+    controller.insert(99, name="保留", region="中", device_type="环境监测", status="online")
+    path = tmp_path / "dup_ids.csv"
+    path.write_text(
+        "id,name,region,device_type,status\n"
+        "1,A,东,温,online\n"
+        "1,B,西,门,offline\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="重复"):
+        controller.load_csv(path)
+    assert [d.id for d in controller.list_devices()] == [99]
+    assert controller.chain.find(99) is not None
+    assert controller.linear.find(99) is not None
+
+
+def test_save_rejects_stale_baseline_when_file_changed(
+    controller: DualHashController, tmp_path: Path
+):
+    controller.insert(101, name="A", region="北", device_type="温", status="online")
+    path = tmp_path / "shared.csv"
+    controller.save_csv(path)
+    # 另一会话加载后写入新内容
+    other = DualHashController(capacity=10)
+    other.load_csv(path)
+    other.insert(202, name="B", region="南", device_type="门", status="offline")
+    other.save_csv(path)
+    # 本会话仍持有旧快照，保存应被拒绝
+    with pytest.raises(ValueError, match="其他会话|重新载入|另存"):
+        controller.save_csv(path)
+    # 重新载入后应可保存
+    controller.load_csv(path)
+    controller.save_csv(path)
+    reloaded = DualHashController(capacity=10)
+    assert reloaded.load_csv(path) == 2
+    assert [d.id for d in reloaded.list_devices()] == [101, 202]
+
+
+def test_configure_success_syncs_capacity_label(controller: DualHashController):
+    controller.insert(1)
+    controller.configure(capacity=8, hash_name="remainder", grow_at=0.75)
+    # 成功路径后公式使用实际表容量
+    assert controller.capacity == controller.chain.table.capacity
+    assert str(controller.capacity) in controller.hash_label
+
+
+def test_search_find_syncs_delete_target(controller: DualHashController):
+    pytest.importorskip("tkinter")
+    from device_system.gui import DeviceSystemApp
+
+    for device_id in (101, 111, 121):
+        controller.insert(device_id)
+    app = DeviceSystemApp(controller)
+    app.withdraw()
+    try:
+        # 模拟默认曾停留在 121 的误导场景
+        app._frames["hash"].device_id_var.set("121")
+        app._frames["search"].id_var.set("101")
+        app._frames["search"]._find_id()
+        assert app._frames["hash"].device_id_var.get() == "101"
+        assert app._frames["devices"].vars["id"].get() == "101"
+        assert app._page == "hash"
+        app.on_delete()
+        assert [d.id for d in controller.list_devices()] == [111, 121]
+        assert controller.chain.find(101) is None
+        assert controller.linear.find(101) is None
+        assert controller.chain.find(121) is not None
+    finally:
+        app.destroy()
+
+
+def test_search_zero_match_not_refilled_as_all(controller: DualHashController):
+    pytest.importorskip("tkinter")
+    from device_system.gui import DeviceSystemApp
+
+    controller.insert(1, name="温湿度传感器", region="东", device_type="环境监测")
+    controller.insert(2, name="门锁", region="西", device_type="安防")
+    app = DeviceSystemApp(controller)
+    app.withdraw()
+    try:
+        search = app._frames["search"]
+        search.name_var.set("不存在的设备名")
+        search._search()
+        assert search.tree.get_children() == ()
+        assert "0" in search.hint.cget("text")
+        # 切页 refresh 不得把空结果偷偷回填成全量
+        app.show_page("hash")
+        app.show_page("search")
+        assert search.tree.get_children() == ()
+        assert search._mode == "criteria"
+        assert "0" in search.hint.cget("text")
+    finally:
+        app.destroy()
+
+
+def test_action_buttons_visible_at_narrow_widths(controller: DualHashController):
+    """980 与 1180 宽度下构建页/设备管理页关键按钮几何右缘不超过窗口。"""
+    pytest.importorskip("tkinter")
+    from device_system.gui import DeviceSystemApp
+
+    app = DeviceSystemApp(controller)
+    try:
+        for width in (980, 1180):
+            app.geometry(f"{width}x760")
+            app.update_idletasks()
+            app.show_page("hash")
+            app.update_idletasks()
+            hash_page = app._frames["hash"]
+            for child in hash_page.scroll.inner.winfo_children():
+                pass
+            # 通过遍历查找按钮文本
+            def button_right_edges(widget, labels):
+                found = {}
+                stack = [widget]
+                while stack:
+                    current = stack.pop()
+                    try:
+                        cls = current.winfo_class()
+                    except Exception:
+                        continue
+                    if cls == "TButton":
+                        text = str(current.cget("text"))
+                        if text in labels:
+                            found[text] = current.winfo_rootx() + current.winfo_width()
+                    stack.extend(list(current.winfo_children()))
+                return found
+
+            labels = {"查找", "插入", "删除", "批量导入", "应用配置"}
+            edges = button_right_edges(hash_page, labels)
+            assert labels <= edges.keys()
+            window_right = app.winfo_rootx() + app.winfo_width()
+            for name, right in edges.items():
+                assert right <= window_right + 2, f"{name} clipped at width={width}: {right}>{window_right}"
+
+            app.show_page("devices")
+            app.update_idletasks()
+            device_labels = {"新增", "更新", "删除", "导出 CSV"}
+            edges = button_right_edges(app._frames["devices"], device_labels)
+            assert device_labels <= edges.keys()
+            for name, right in edges.items():
+                assert right <= window_right + 2, f"{name} clipped at width={width}: {right}>{window_right}"
+    finally:
+        app.destroy()
+
