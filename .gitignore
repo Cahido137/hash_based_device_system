@@ -19,3 +19,8 @@ htmlcov/
 .env
 .env.*
 !.env.example
+
+# PyInstaller
+build/
+dist/
+*.egg-info/

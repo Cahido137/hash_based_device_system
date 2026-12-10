@@ -1,0 +1,179 @@
+name: Release binaries
+
+on:
+  create:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Tag or ref to build (e.g. refs/tags/v0.2.0). Empty = github.ref"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'create' && startsWith(github.ref, 'refs/tags/v'))
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_os: windows
+            artifact_arch: amd64
+          - os: macos-latest
+            artifact_os: macos
+            artifact_arch: arm64
+          - os: macos-13
+            artifact_os: macos
+            artifact_arch: x86_64
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: build
+    steps:
+      - name: Resolve ref
+        id: ref
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          REF='${{ inputs.ref }}'
+          if [ -z "$REF" ]; then
+            REF='${{ github.ref }}'
+          fi
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "Building ref=$REF"
+
+      - name: Checkout tagged source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.ref.outputs.ref }}
+          path: build
+
+      - name: Checkout packaging from default branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: packaging-src
+          sparse-checkout: |
+            packaging
+            requirements-release.txt
+          sparse-checkout-cone-mode: false
+
+      - name: Overlay packaging files
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          rm -rf build/packaging
+          cp -R packaging-src/packaging build/packaging
+          cp packaging-src/requirements-release.txt build/requirements-release.txt
+          ls -la build/packaging
+          test -f build/packaging/gui.spec
+          test -f build/packaging/cli.spec
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-release.txt
+
+      - name: Detect GUI / CLI mode
+        id: mode
+        run: |
+          if [ -f device_system/gui.py ]; then
+            echo "mode=gui" >> "$GITHUB_OUTPUT"
+            echo "spec=packaging/gui.spec" >> "$GITHUB_OUTPUT"
+            echo "Detected GUI build"
+          else
+            echo "mode=cli" >> "$GITHUB_OUTPUT"
+            echo "spec=packaging/cli.spec" >> "$GITHUB_OUTPUT"
+            echo "No gui.py — falling back to CLI build"
+          fi
+
+      - name: Build with PyInstaller
+        run: |
+          python -m PyInstaller --noconfirm --clean "${{ steps.mode.outputs.spec }}"
+          test -d dist/HashDeviceSystem
+
+      - name: Package zip
+        id: zip
+        run: |
+          TAG_NAME='${{ steps.ref.outputs.ref }}'
+          TAG_NAME="${TAG_NAME##*/}"
+          MODE='${{ steps.mode.outputs.mode }}'
+          NAME="HashDeviceSystem-${TAG_NAME}-${{ matrix.artifact_os }}-${{ matrix.artifact_arch }}-${MODE}"
+          mkdir -p ../artifacts
+          (
+            cd dist
+            if command -v zip >/dev/null 2>&1; then
+              zip -r "../../artifacts/${NAME}.zip" HashDeviceSystem
+            else
+              powershell -NoProfile -Command "Compress-Archive -Path 'HashDeviceSystem' -DestinationPath '../../artifacts/${NAME}.zip' -Force"
+            fi
+          )
+          ls -la ../artifacts
+          echo "asset=${NAME}.zip" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.zip.outputs.asset }}
+          path: artifacts/${{ steps.zip.outputs.asset }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve ref
+        id: ref
+        shell: bash
+        run: |
+          REF='${{ inputs.ref }}'
+          if [ -z "$REF" ]; then
+            REF='${{ github.ref }}'
+          fi
+          TAG="${REF##*/}"
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-assets
+          merge-multiple: true
+
+      - name: List assets
+        run: ls -laR dist-assets
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ref.outputs.tag }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          ASSETS=(dist-assets/*.zip)
+          if [ ${#ASSETS[@]} -eq 0 ]; then
+            echo "No zip assets found" >&2
+            exit 1
+          fi
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Release $TAG exists — uploading/clobbering assets"
+            gh release upload "$TAG" "${ASSETS[@]}" --repo "${{ github.repository }}" --clobber
+          else
+            echo "Creating release $TAG"
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --repo "${{ github.repository }}" \
+              --title "$TAG" \
+              --notes "Automated Windows / macOS binaries for \`$TAG\`."
+          fi
+          gh release view "$TAG" --repo "${{ github.repository }}"

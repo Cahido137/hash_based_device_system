@@ -82,7 +82,12 @@ python -m device_system --strategy linear --hash folding --grow-at 0.75
 
 REPL 命令包括 `help`、`add`、`find`、`delete`、`import_csv`、`load`、`save`、`search`、`table`、`config`。
 
-### 测试
+### 发布
+
+阶段版本会打 `v*` tag，GitHub Actions 自动打 Windows / macOS 包：
+https://github.com/Cahido137/hash_based_device_system/releases
+
+## 测试
 
 ```bash
 python -m pytest -q
@@ -171,9 +176,12 @@ id,name,region,device_type,status
 
 ```text
 .
-├── device_system/       # 源码包
-├── tests/               # pytest
-├── experiments/         # 样本数据、基准 CSV、分析说明
-├── requirements-dev.txt # 开发依赖（pytest）
+├── device_system/            # 源码包
+├── packaging/                # PyInstaller 入口与 spec
+├── tests/                    # pytest
+├── experiments/              # 样本数据、基准 CSV、分析说明
+├── .github/workflows/        # 发布流水线
+├── requirements-dev.txt      # 开发依赖（pytest）
+├── requirements-release.txt  # 打包依赖（pyinstaller）
 └── pytest.ini
 ```
