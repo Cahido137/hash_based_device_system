@@ -155,6 +155,8 @@ id,name,region,device_type,status
 
 自动扩容阈值目前靠启动参数 `--grow-at`，界面里没有单独开关。
 
+现场演示的启动命令、操作顺序和预期结果见 [题目二答辩演示](experiments/defense-demo.md)。
+
 ## 测试
 
 | 套件 | 内容 |
