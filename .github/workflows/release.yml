@@ -57,7 +57,26 @@ jobs:
         run: python -m pip install -r requirements-dev.txt -r requirements-release.txt
 
       - name: Run full test suite
+        if: runner.os != 'Windows'
         run: python -m pytest -q -rs
+
+      - name: Run full Windows test suite
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -m pytest -q -rs --ignore=tests/test_gui.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # A fresh Tcl interpreter process keeps Tk initialization independent between tests.
+          $collected = python -m pytest -q --collect-only tests/test_gui.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $guiTests = @($collected | Where-Object { $_ -match '^[^:]*test_gui\.py::' })
+          if ($guiTests.Count -eq 0) { throw 'No Tk tests were collected' }
+          foreach ($testCase in $guiTests) {
+            python -m pytest -q -rs $testCase
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Write-Host "Passed $($guiTests.Count) Tk test cases in separate processes"
 
       - name: Set package version
         shell: bash
