@@ -137,20 +137,30 @@ class HashBuildView(ttk.Frame):
         ttk.Entry(toolbar, textvariable=self.capacity_var, width=8).grid(row=1, column=1, sticky="w", padx=(0, 12))
 
         ttk.Label(toolbar, text="设备编号", style="FieldLabel.TLabel").grid(row=0, column=2, sticky="w")
-        self.device_id_var = tk.StringVar(value="121")
+        # 默认留空，避免检索命中后仍显示无关编号导致误删
+        self.device_id_var = tk.StringVar(value="")
         ttk.Entry(toolbar, textvariable=self.device_id_var, width=10).grid(row=1, column=2, sticky="w", padx=(0, 12))
 
+        # 操作按钮单独一行，窄窗口（980/1180）下避免与输入框抢宽度被裁切
         btn_row = ttk.Frame(toolbar, style="Card.TFrame")
-        btn_row.grid(row=1, column=3, sticky="e")
-        ttk.Button(btn_row, text="查找", style="Primary.TButton", command=self.app.on_find).pack(side="left", padx=4)
-        ttk.Button(btn_row, text="插入", style="Outline.TButton", command=self.app.on_insert).pack(side="left", padx=4)
-        ttk.Button(btn_row, text="删除", style="Outline.TButton", command=self.app.on_delete).pack(side="left", padx=4)
-        ttk.Button(btn_row, text="批量导入", style="Outline.TButton", command=self.app.on_import).pack(side="left", padx=4)
-        ttk.Button(btn_row, text="应用配置", style="Outline.TButton", command=self.app.apply_hash_config).pack(
-            side="left", padx=4
+        btn_row.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        buttons = (
+            ("查找", "Primary.TButton", self.app.on_find),
+            ("插入", "Outline.TButton", self.app.on_insert),
+            ("删除", "Outline.TButton", self.app.on_delete),
+            ("批量导入", "Outline.TButton", self.app.on_import),
+            ("应用配置", "Outline.TButton", self.app.apply_hash_config),
         )
+        for index, (label, style_name, command) in enumerate(buttons):
+            ttk.Button(btn_row, text=label, style=style_name, command=command).grid(
+                row=index // 3, column=index % 3, sticky="ew", padx=4, pady=2
+            )
+        for col in range(3):
+            btn_row.columnconfigure(col, weight=1)
 
-        toolbar.columnconfigure(3, weight=1)
+        toolbar.columnconfigure(0, weight=1)
+        toolbar.columnconfigure(1, weight=1)
+        toolbar.columnconfigure(2, weight=1)
 
         self.input_label = ttk.Label(root, text="输入数据：", style="Muted.TLabel")
         self.input_label.pack(anchor="w", padx=24, pady=(0, 8))
@@ -422,14 +432,20 @@ class DeviceManageView(ttk.Frame):
             state="readonly",
             width=12,
         ).grid(row=1, column=4, sticky="w", padx=4)
+        # 按钮换到下一行自适应网格，避免 980/1180 宽下右侧「导出 CSV」被裁切
         actions = ttk.Frame(form, style="Card.TFrame")
-        actions.grid(row=1, column=5, padx=8)
-        ttk.Button(actions, text="新增", style="Primary.TButton", command=self._add).pack(side="left", padx=3)
-        ttk.Button(actions, text="更新", style="Outline.TButton", command=self._update).pack(side="left", padx=3)
-        ttk.Button(actions, text="删除", style="Outline.TButton", command=self._delete).pack(side="left", padx=3)
-        ttk.Button(actions, text="导出 CSV", style="Outline.TButton", command=self.app.on_export).pack(
-            side="left", padx=3
+        actions.grid(row=2, column=0, columnspan=5, sticky="ew", pady=(10, 0))
+        action_buttons = (
+            ("新增", "Primary.TButton", self._add),
+            ("更新", "Outline.TButton", self._update),
+            ("删除", "Outline.TButton", self._delete),
+            ("导出 CSV", "Outline.TButton", self.app.on_export),
         )
+        for index, (label, style_name, command) in enumerate(action_buttons):
+            ttk.Button(actions, text=label, style=style_name, command=command).grid(
+                row=0, column=index, sticky="ew", padx=3, pady=2
+            )
+            actions.columnconfigure(index, weight=1)
 
         table_card = ttk.Frame(root, style="Card.TFrame", padding=12)
         table_card.pack(fill="x", padx=16, pady=(0, 16))
@@ -512,7 +528,11 @@ class DeviceManageView(ttk.Frame):
 
 
 class SearchView(ttk.Frame):
-    """设备检索页：组合条件检索。"""
+    """设备检索页：组合条件检索。
+
+    状态机区分全量 / 属性检索 / 编号查找；零匹配保持空表，
+    切页 refresh 时不会偷偷回填全部设备。
+    """
 
     def __init__(self, master, app: "DeviceSystemApp"):
         super().__init__(master, style="Content.TFrame")
@@ -525,6 +545,11 @@ class SearchView(ttk.Frame):
         self.name_var = tk.StringVar()
         self.region_var = tk.StringVar()
         self.type_var = tk.StringVar()
+        # all | criteria | find_id
+        self._mode = "all"
+        self._criteria: dict[str, str] = {}
+        self._find_key: int | None = None
+        self._data_token: tuple[int, ...] | None = None
         for col, (label, var) in enumerate(
             (("名称", self.name_var), ("区域", self.region_var), ("类型", self.type_var))
         ):
@@ -561,18 +586,33 @@ class SearchView(ttk.Frame):
         if self.type_var.get().strip():
             criteria["device_type"] = self.type_var.get().strip()
         try:
-            rows = self.app.controller.search(**criteria)
+            rows = self.app.controller.search(**criteria) if criteria else self.app.controller.list_devices()
         except Exception as error:
             messagebox.showerror("检索失败", str(error), parent=self)
             return
+        self._mode = "criteria" if criteria else "all"
+        self._criteria = dict(criteria)
+        self._find_key = None
+        self._data_token = tuple(d.id for d in self.app.controller.list_devices())
         self._fill(rows)
-        self.hint.configure(text=f"共 {len(rows)} 条匹配")
+        if criteria:
+            self.hint.configure(text=f"共 {len(rows)} 条匹配")
+        else:
+            self.hint.configure(text=f"当前共 {len(rows)} 台设备")
 
     def _find_id(self) -> None:
         try:
             device_id = int(self.id_var.get().strip())
             device, _, _ = self.app.controller.find(device_id)
-            self.app.refresh()
+            self._mode = "find_id"
+            self._find_key = device_id
+            self._criteria = {}
+            self._data_token = tuple(d.id for d in self.app.controller.list_devices())
+            # 命中后同步构建页与设备管理页的操作编号，避免仍删默认 121
+            if device is not None:
+                self.app.sync_operation_device(device)
+            else:
+                self.app.sync_operation_device_id(device_id)
             self._fill([device] if device else [])
             self.hint.configure(text="命中 1 条" if device else "未找到设备")
             self.app.show_page("hash")
@@ -595,10 +635,31 @@ class SearchView(ttk.Frame):
                 ),
             )
 
+    def _apply_mode(self) -> None:
+        """按当前检索模式重求值；零匹配保持空表。"""
+        if self._mode == "all":
+            rows = self.app.controller.list_devices()
+            self._fill(rows)
+            self.hint.configure(text=f"当前共 {len(rows)} 台设备")
+            return
+        if self._mode == "criteria":
+            rows = self.app.controller.search(**self._criteria) if self._criteria else self.app.controller.list_devices()
+            self._fill(rows)
+            self.hint.configure(text=f"共 {len(rows)} 条匹配")
+            return
+        # find_id：不调用 controller.find，避免刷新时改写构建页探测高亮
+        key = self._find_key
+        rows = [device for device in self.app.controller.list_devices() if device.id == key]
+        self._fill(rows)
+        self.hint.configure(text="命中 1 条" if rows else "未找到设备")
+
     def render(self, state: ComparisonState) -> None:
-        if not self.tree.get_children():
-            self._fill(self.app.controller.list_devices())
-            self.hint.configure(text=f"当前共 {len(state.input_ids)} 台设备")
+        token = tuple(state.input_ids)
+        if self._data_token != token:
+            self._data_token = token
+            self._apply_mode()
+        elif self._mode == "all":
+            self._apply_mode()
         self.scroll.update_scrollregion()
 
 
@@ -827,8 +888,28 @@ class DeviceSystemApp(tk.Tk):
             if hasattr(frame, "render"):
                 frame.render(state)
 
+    def sync_operation_device_id(self, device_id: int) -> None:
+        """将构建页（及设备管理表单）的操作编号同步为指定值。"""
+        self._frames["hash"].device_id_var.set(str(device_id))
+        manage = self._frames.get("devices")
+        if manage is not None and hasattr(manage, "vars"):
+            manage.vars["id"].set(str(device_id))
+
+    def sync_operation_device(self, device: Device) -> None:
+        """同步操作编号，并尽量填充设备管理表单字段。"""
+        self.sync_operation_device_id(device.id)
+        manage = self._frames.get("devices")
+        if manage is None or not hasattr(manage, "vars"):
+            return
+        manage.vars["name"].set(device.name)
+        manage.vars["region"].set(device.region)
+        manage.vars["device_type"].set(device.device_type)
+        manage.vars["status"].set(device.status.value)
+
     def _parse_device_id(self) -> int:
         raw = self._frames["hash"].device_id_var.get().strip()
+        if not raw:
+            raise ValueError("请先填写设备编号")
         return int(raw)
 
     def apply_hash_config(self) -> None:
