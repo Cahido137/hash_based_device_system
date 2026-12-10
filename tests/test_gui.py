@@ -877,10 +877,198 @@ def test_wheel_events_over_content_and_nested_canvas():
         wheel(inner)
         assert outer.yview()[0] > 0
 
+        inner.yview("scroll", -5, "units")
+        outer.yview_moveto(0)
+        app.update()
+        start = inner.canvasy(0)
+        wheel(inner)
+        assert inner.canvasy(0) == start + 5
+        assert outer.canvasy(0) == 27
+
         outer.yview_moveto(0)
         app.update()
         if app.tk.call("info", "commands", "::tk::PreciseScrollDeltas"):
             wheel(page.input_label, "<TouchpadScroll>", 65535)  # dy=-1
             assert outer.yview()[0] > 0
+    finally:
+        app.destroy()
+
+
+def test_hidden_pages_are_lazy_and_scroll_reaches_last_address(monkeypatch):
+    pytest.importorskip("tkinter")
+    from device_system.gui import DeviceSystemApp
+
+    controller = DualHashController(capacity=2000)
+    controller.insert(1999)
+    app = DeviceSystemApp(controller)
+    try:
+        page = app._frames["hash"]
+        card = page.chain_card
+        chart = app._frames["perf"].canvas
+        app.update()
+        assert not chart.find_all()
+        assert len(card.canvas.find_all()) < 100
+        card.canvas.yview_moveto(1)
+        app.update()
+        assert card.canvas.find_withtag("device-1999")
+
+        snapshot = controller.snapshot
+        calls = []
+
+        def count_snapshots():
+            calls.append(controller.comparison_version)
+            return snapshot()
+
+        monkeypatch.setattr(controller, "snapshot", count_snapshots)
+        app.show_page("devices")
+        controller.insert(3)
+        app.refresh()
+        app.show_page("search")
+        assert calls == []
+        app.show_page("perf")
+        app.update()
+        assert len(calls) == 1
+        chart.xview_moveto(1)
+        app.update()
+        assert len(chart.find_all()) < 100
+        assert any(chart.type(item) == "text" and chart.itemcget(item, "text") == "1999"
+                   for item in chart.find_withtag("bar"))
+
+        app.show_page("hash")
+        assert len(calls) == 1
+        controller.configure(capacity=2100)
+        app.refresh()
+        assert len(calls) == 2
+        assert card._snapshot.capacity == 2100
+    finally:
+        app.destroy()
+
+
+def test_device_rows_preserve_selection_and_viewport_after_update():
+    pytest.importorskip("tkinter")
+    from device_system.gui import DeviceSystemApp
+
+    controller = DualHashController(capacity=64)
+    for device_id in range(50):
+        controller.insert(device_id)
+    app = DeviceSystemApp(controller)
+    try:
+        app.show_page("devices")
+        app.update()
+        manage = app._frames["devices"]
+        tree = manage.tree
+        tree.selection_set("16")
+        tree.yview("scroll", 12, "units")
+        app.update()
+        top = tree.yview()[0]
+        assert 0 < top < 1
+
+        app.show_page("hash")
+        app.show_page("devices")
+        manage.vars["name"].set("新名称")
+        manage._update()
+        app.update()
+        assert tree.selection() == ("16",)
+        assert tree.item("16", "values")[1] == "新名称"
+        assert tree.yview()[0] == top
+
+        controller.delete(2)
+        app.refresh()
+        app.update()
+        assert tree.selection() == ("16",)
+        rows = tree.get_children()
+        assert rows[round(tree.yview()[0] * len(rows))] == "12"
+    finally:
+        app.destroy()
+
+
+def test_management_insert_replays_previous_capacity_and_devices():
+    pytest.importorskip("tkinter")
+    from device_system.gui import DeviceSystemApp, table_content_height
+
+    controller = DualHashController(capacity=4, grow_at=0.75)
+    app = DeviceSystemApp(controller)
+    try:
+        app.show_page("devices")
+        manage = app._frames["devices"]
+        for device_id in (0, 4, 8):
+            manage.vars["id"].set(str(device_id))
+            manage._add()
+        app.show_page("hash")
+        page = app._frames["hash"]
+        canvas = page.chain_card.canvas
+        assert int(canvas.cget("scrollregion").split()[-1]) == table_content_height(4)
+        assert canvas.find_withtag("device-4")
+        assert not canvas.find_withtag("device-8")
+        page.demo_end.invoke()
+        assert int(canvas.cget("scrollregion").split()[-1]) == table_content_height(8)
+        assert canvas.find_withtag("device-8")
+    finally:
+        app.destroy()
+
+
+def test_large_migration_batch_preserves_key_frames_and_single_step(monkeypatch):
+    pytest.importorskip("tkinter")
+    from device_system.gui import DeviceSystemApp
+
+    controller = DualHashController(capacity=128, grow_at=0.75)
+    for device_id in range(95):
+        controller.insert(device_id)
+    app = DeviceSystemApp(controller)
+    try:
+        page = app._frames["hash"]
+        scheduled = {}
+
+        def schedule(_delay, callback):
+            scheduled["next"] = callback
+            return "next"
+
+        monkeypatch.setattr(page, "after", schedule)
+        monkeypatch.setattr(page, "after_cancel", scheduled.pop)
+        page.device_id_var.set("95")
+        app.on_insert()
+        sides = controller.last_demo_steps()
+        visited = {page._demo_index}
+        while scheduled:
+            scheduled.pop("next")()
+            visited.add(page._demo_index)
+        all_key_frames = {i for side in sides for i, step in enumerate(side) if step.state != "migrate"}
+        assert all_key_frames <= visited
+        assert len(visited) < len(sides[1]) // 2
+
+        resize = next(i for i, step in enumerate(sides[1]) if step.state == "resize")
+        page.seek_demo(resize)
+        page.demo_next.invoke()
+        assert page._demo_index == resize + 1
+        assert "重散列迁移" in page.probe_card.step_status.cget("text")
+        page.demo_end.invoke()
+        assert page._demo_index == max(map(len, sides)) - 1
+        assert not scheduled
+    finally:
+        app.destroy()
+
+
+def test_manual_scroll_cancels_and_suspends_animated_follow():
+    pytest.importorskip("tkinter")
+    from device_system.gui import DeviceSystemApp
+    from device_system.gui_controller import DemoStep
+
+    app = DeviceSystemApp(DualHashController(capacity=128))
+    try:
+        app.update()
+        card = app._frames["hash"].chain_card
+        step = DemoStep("find", 108, "chain", 128, 108, "hash", "计算初始地址")
+        card.show_step(step, pending=None, follow=True, smooth=True)
+        assert card._follow_timer is not None
+        start = card.canvas.canvasy(0)
+        app._scroll_wheel((card.canvas,), "y", -1)
+        assert card._follow_timer is None
+        manual = card.canvas.canvasy(0)
+        assert manual < start
+        card.show_step(step, pending=None, follow=True, smooth=True)
+        assert card.canvas.canvasy(0) == manual
+        card.resume_follow()
+        card.show_step(step, pending=None, follow=True)
+        assert card.canvas.canvasy(0) > manual
     finally:
         app.destroy()
