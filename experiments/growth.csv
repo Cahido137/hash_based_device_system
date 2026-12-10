@@ -1,9 +1,9 @@
 strategy,function,fixed_capacity,fixed_insert_ns,grown_capacity,grow_insert_ns
-chain,remainder,1024,375,2048,227917
-chain,folding,1024,375,2048,275709
-linear,remainder,1024,500,2048,245125
-linear,folding,1024,750,2048,334625
-quadratic,remainder,1024,417,2048,240208
-quadratic,folding,1024,875,2048,325041
-double,remainder,1024,542,2048,341042
-double,folding,1024,1000,2048,439166
+chain,remainder,1024,459,2048,264583
+chain,folding,1024,417,2048,323584
+linear,remainder,1024,542,2048,289792
+linear,folding,1024,917,2048,390875
+quadratic,remainder,1024,500,2048,264334
+quadratic,folding,1024,958,2048,338833
+double,remainder,1024,542,2048,382375
+double,folding,1024,1084,2048,462625

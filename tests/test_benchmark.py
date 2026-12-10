@@ -1,6 +1,8 @@
 import pytest
 
+from device_system import growth_benchmark
 from device_system.benchmark import dataset, measure
+from device_system.config import make_table
 
 
 @pytest.mark.parametrize("distribution", ["sequential", "clustered", "random"])
@@ -29,8 +31,28 @@ def test_clustered_keys_increase_chain_work():
 
 
 def test_growth_benchmark_compares_same_threshold_insert():
-    from device_system.growth_benchmark import measure_growth
-
-    fixed, grown = measure_growth("linear", "remainder", 16, 0.75, 2)
+    fixed, grown = growth_benchmark.measure_growth("linear", "remainder", 16, 0.75, 2)
     assert (fixed[0], grown[0]) == (16, 32)
     assert fixed[1] > 0 and grown[1] > 0
+
+
+def test_growth_benchmark_times_first_resize_at_fractional_threshold(monkeypatch):
+    tables = []
+    timed_states = []
+
+    def track_table(*args):
+        table = make_table(*args)
+        tables.append(table)
+        return table
+
+    def clock():
+        table = tables[-1]
+        timed_states.append((table.size, table.capacity))
+        return len(timed_states)
+
+    monkeypatch.setattr(growth_benchmark, "make_table", track_table)
+    monkeypatch.setattr(growth_benchmark, "perf_counter_ns", clock)
+
+    growth_benchmark.measure_growth("linear", "remainder", 100, 0.14, 1)
+
+    assert timed_states == [(13, 100), (14, 100), (13, 100), (14, 200)]
