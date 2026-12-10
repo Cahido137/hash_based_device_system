@@ -223,3 +223,88 @@ def test_strategy_card_renders_all_addresses_without_truncation(controller: Dual
         assert card.footer.cget("text").startswith("查找次数")
     finally:
         root.destroy()
+
+
+def test_import_100_auto_expands_without_tombstone_residue(controller: DualHashController):
+    path = Path("experiments/sample-import-100.csv")
+    result = controller.import_csv(path)
+    assert result.count == 100
+    assert controller.chain.table.size == 100
+    assert controller.linear.table.size == 100
+    assert controller.capacity >= 100
+    assert controller.chain.table.capacity == controller.capacity
+    assert controller.linear.table.capacity == controller.capacity
+    assert len(controller.list_devices()) == 100
+    state = controller.snapshot()
+    assert len(state.input_ids) == 100
+    # 成功导入后不应因回滚残留而出现「整表删除标记」
+    deleted = sum(1 for b in state.linear.buckets if b.states == ["deleted"])
+    occupied = sum(1 for b in state.linear.buckets if b.device_ids)
+    assert occupied == 100
+    assert deleted == 0
+
+
+def test_import_failure_keeps_tables_synced(controller: DualHashController, tmp_path: Path):
+    controller.insert(1)
+    # 构造会在解析后写入阶段失败的场景已较少；用冲突触发失败，确认无残留不同步
+    path = tmp_path / "conflict.csv"
+    path.write_text(
+        "id,name,region,device_type,status\n"
+        "1,不同名字,北,温,online\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="冲突"):
+        controller.import_csv(path)
+    assert [d.id for d in controller.list_devices()] == [1]
+    assert controller.chain.table.size == 1
+    assert controller.linear.table.size == 1
+    assert controller.chain.find(1) is not None
+    assert controller.linear.find(1) is not None
+
+
+def test_delete_keeps_dual_tables_and_list_synced(controller: DualHashController):
+    for device_id in (101, 111, 121):
+        controller.insert(device_id)
+    controller.delete(111)
+    assert [d.id for d in controller.list_devices()] == [101, 121]
+    assert controller.chain.table.size == 2
+    assert controller.linear.table.size == 2
+    assert controller.chain.find(111) is None
+    assert controller.linear.find(111) is None
+    state = controller.snapshot()
+    assert state.input_ids == [101, 121]
+    # 线性探测在删除位保留 tombstone，仅该地址显示删除标记
+    deleted_addrs = [b.address for b in state.linear.buckets if b.states == ["deleted"]]
+    assert deleted_addrs == [2]
+    occupied_ids = [b.device_ids[0] for b in state.linear.buckets if b.device_ids]
+    assert occupied_ids == [101, 121]
+
+
+def test_strategy_card_binds_mousewheel_helpers():
+    pytest.importorskip("tkinter")
+    import tkinter as tk
+
+    from device_system.gui import StrategyCard
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        card = StrategyCard(root, "线性探测法", chain_mode=False)
+        assert hasattr(card, "_activate_mousewheel")
+        assert hasattr(card, "_deactivate_mousewheel")
+        assert StrategyCard._wheel_delta(type("E", (), {"num": 4, "delta": 0})()) == -1
+        assert StrategyCard._wheel_delta(type("E", (), {"num": 5, "delta": 0})()) == 1
+        assert StrategyCard._wheel_delta(type("E", (), {"num": None, "delta": 120})()) == -1
+        assert StrategyCard._wheel_delta(type("E", (), {"num": None, "delta": -120})()) == 1
+        assert StrategyCard._wheel_delta(type("E", (), {"num": None, "delta": 1})()) == -1
+        card._activate_mousewheel()
+        assert card._wheel_bound is True
+        card._deactivate_mousewheel()
+        assert card._wheel_bound is False
+        before = float(card.canvas.yview()[0])
+        card.canvas.configure(scrollregion=(0, 0, 200, 2000))
+        card._on_mousewheel(type("E", (), {"num": 5, "delta": 0})())
+        after = float(card.canvas.yview()[0])
+        assert after >= before
+    finally:
+        root.destroy()
