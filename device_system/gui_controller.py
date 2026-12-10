@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -89,16 +90,46 @@ class DualHashController:
         self._last_chain_trace: Trace | None = None
         self._last_linear_trace: Trace | None = None
         self._last_found: bool | None = None
+        # 共享 CSV 路径 -> 内容摘要；用于拒绝覆盖其他会话已改写的文件
+        self._csv_baseline: dict[str, str] = {}
         self._rebuild_services(capacity)
 
+    @staticmethod
+    def _file_digest(path: Path) -> str:
+        """计算 CSV 文件内容的 SHA-256 十六进制摘要。"""
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def _remember_csv_baseline(self, path: Path) -> None:
+        """记录 path 当前磁盘内容为后续保存的基线。"""
+        resolved = path.resolve()
+        self._csv_baseline[str(resolved)] = self._file_digest(resolved)
+
+    def _build_pair(
+        self,
+        capacity: int,
+        hash_name: str,
+        grow_at: float | None,
+        order: list[int] | None = None,
+        devices: dict[int, Device] | None = None,
+    ) -> tuple[DeviceService, DeviceService]:
+        """在局部候选表上迁移设备；失败时不影响公开状态。"""
+        order = self._order if order is None else order
+        devices = self._devices if devices is None else devices
+        chain = DeviceService(make_table("chain", hash_name, capacity, grow_at))
+        linear = DeviceService(make_table("linear", hash_name, capacity, grow_at))
+        for device_id in order:
+            device = devices[device_id]
+            chain.add(device)
+            linear.add(device)
+        return chain, linear
+
     def _rebuild_services(self, capacity: int) -> None:
+        """完整构建候选双表成功后再替换公开引用。"""
+        chain, linear = self._build_pair(capacity, self.hash_name, self.grow_at)
+        self.chain = chain
+        self.linear = linear
         self.capacity = capacity
-        self.chain = DeviceService(make_table("chain", self.hash_name, capacity, self.grow_at))
-        self.linear = DeviceService(make_table("linear", self.hash_name, capacity, self.grow_at))
-        for device_id in self._order:
-            device = self._devices[device_id]
-            self.chain.add(device)
-            self.linear.add(device)
+        self._sync_capacity_from_tables()
 
     @property
     def hash_label(self) -> str:
@@ -133,10 +164,14 @@ class DualHashController:
             raise ValueError("未知的散列函数")
         if capacity < 1:
             raise ValueError("容量必须大于 0")
+        # 先在候选表上完成迁移；失败则公开 hash/capacity/双表均保持原状
+        chain, linear = self._build_pair(capacity, hash_name, grow_at)
         self.hash_name = hash_name
         self.grow_at = grow_at
+        self.chain = chain
+        self.linear = linear
+        self._sync_capacity_from_tables()
         self._clear_search()
-        self._rebuild_services(capacity)
 
     def _clear_search(self) -> None:
         self._last_key = None
@@ -236,9 +271,21 @@ class DualHashController:
 
         Returns:
             更新前的原设备（以拉链表为准）。
+
+        Raises:
+            KeyError: 任一侧更新失败；失败时两侧与 `_devices` 回滚到更新前。
         """
-        previous = self.chain.update(device)
-        self.linear.update(device)
+        if device.id not in self._devices:
+            raise KeyError(device.id)
+        # DeviceService.update 无返回值，先从工作区快照原记录以便回滚
+        previous = self._devices[device.id]
+        self.chain.update(device)
+        try:
+            self.linear.update(device)
+        except Exception:
+            # 线性表失败时把拉链表恢复为原记录，与 delete 对称
+            self.chain.update(previous)
+            raise
         self._devices[device.id] = device
         self._clear_search()
         return previous
@@ -257,6 +304,8 @@ class DualHashController:
         device = self.chain.find(device_id, chain_trace)
         linear_device = self.linear.find(device_id, linear_trace)
         if (device is None) != (linear_device is None):
+            raise RuntimeError("双表数据不一致")
+        if device is not None and device != linear_device:
             raise RuntimeError("双表数据不一致")
         self._last_key = device_id
         self._last_chain_trace = chain_trace
@@ -304,46 +353,90 @@ class DualHashController:
         if not to_add:
             return ImportResult(count=0, warnings=warnings)
 
-        prev_order = list(self._order)
-        prev_devices = dict(self._devices)
-        prev_capacity = self.capacity
-        try:
-            for device in to_add:
-                self._devices[device.id] = device
-                self._order.append(device.id)
-            capacity = self._capacity_for(len(self._order))
-            self._rebuild_services(capacity)
-            self._sync_capacity_from_tables()
-        except Exception:
-            self._order = prev_order
-            self._devices = prev_devices
-            self._rebuild_services(prev_capacity)
-            self.capacity = prev_capacity
-            raise
+        order = list(self._order)
+        devices_map = dict(self._devices)
+        for device in to_add:
+            devices_map[device.id] = device
+            order.append(device.id)
+        # 固定容量下按候选总数扩容；在局部表迁移成功后再提交
+        if self.grow_at is not None:
+            capacity = self.capacity
+        else:
+            capacity = max(self.capacity, 1)
+            while capacity < len(order):
+                capacity *= 2
+        chain, linear = self._build_pair(
+            capacity, self.hash_name, self.grow_at, order=order, devices=devices_map
+        )
+        self._order = order
+        self._devices = devices_map
+        self.chain = chain
+        self.linear = linear
+        self._sync_capacity_from_tables()
         self._clear_search()
         return ImportResult(count=len(to_add), warnings=warnings)
 
     def save_csv(self, path: Path) -> None:
-        """将当前数据集保存为 CSV。"""
+        """将当前数据集保存为 CSV。
+
+        若目标文件已存在且相对本控制器上次成功 load/save 的基线已变化，
+        则拒绝静默覆盖，提示重新载入或另存。
+
+        Raises:
+            ValueError: 磁盘文件相对基线已变更。
+        """
+        path = Path(path)
+        if path.exists():
+            resolved = str(path.resolve())
+            current = self._file_digest(path)
+            baseline = self._csv_baseline.get(resolved)
+            if baseline is not None and baseline != current:
+                raise ValueError(
+                    "CSV 文件已被其他会话修改，请重新载入或另存为，避免覆盖更新"
+                )
         self.chain.save(path)
+        self._remember_csv_baseline(path)
 
     def load_csv(self, path: Path) -> int:
         """用 CSV 完整替换两套表中的数据集。
+
+        先在局部校验唯一编号并构建候选双表，全部成功后再替换公开状态；
+        失败时保留原 `_order` / `_devices` 与双表。
 
         Args:
             path: 先前保存的 CSV。
 
         Returns:
             恢复的设备数量。
+
+        Raises:
+            ValueError: 表头/字段非法或编号重复。
         """
         from .service import read_devices
 
+        path = Path(path)
         devices = list(read_devices(path))
-        self._order = [device.id for device in devices]
-        self._devices = {device.id: device for device in devices}
-        self._clear_search()
-        self._rebuild_services(self._capacity_for(len(devices)))
+        order: list[int] = []
+        devices_map: dict[int, Device] = {}
+        for device in devices:
+            if device.id in devices_map:
+                raise ValueError(f"CSV 含重复设备编号: {device.id}")
+            order.append(device.id)
+            devices_map[device.id] = device
+        # 按当前扩容策略计算候选容量，再在局部表上迁移
+        capacity = self._capacity_for(len(order))
+        # 临时用候选 order 长度：_capacity_for 只依赖 count 与 self.grow_at/capacity
+        # 上面传入的是 len(order)，与 self._order 无关，正确。
+        chain, linear = self._build_pair(
+            capacity, self.hash_name, self.grow_at, order=order, devices=devices_map
+        )
+        self._order = order
+        self._devices = devices_map
+        self.chain = chain
+        self.linear = linear
         self._sync_capacity_from_tables()
+        self._clear_search()
+        self._remember_csv_baseline(path)
         return len(devices)
 
     def search(self, **criteria: str) -> list[Device]:
