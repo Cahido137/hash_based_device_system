@@ -117,7 +117,7 @@ jobs:
           ditto "$mountpoint/$app" "$installed"
           codesign --verify --deep --strict "$installed"
           executable="$installed/Contents/MacOS/HashDeviceSystem"
-          lipo -verify_arch arm64 "$executable"
+          lipo "$executable" -verify_arch arm64
           python -c "import subprocess, sys; subprocess.run(sys.argv[1:], check=True, timeout=30)" "$executable" --smoke-test
           echo "macOS disk image and installed Tk GUI launch passed"
 
