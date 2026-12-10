@@ -231,6 +231,11 @@ class StrategyCard(ttk.Frame):
         self.v_scroll.grid(row=0, column=1, sticky="ns")
         self.h_scroll.grid(row=1, column=0, sticky="ew")
 
+        # macOS 触控板/滚轮常落在画布外的父级；Enter 时 bind_all，Leave 时释放
+        self._wheel_bound = False
+        for widget in (self.canvas, body):
+            widget.bind("<Enter>", self._activate_mousewheel, add="+")
+            widget.bind("<Leave>", self._deactivate_mousewheel, add="+")
         self.canvas.bind("<MouseWheel>", self._on_mousewheel)
         self.canvas.bind("<Shift-MouseWheel>", self._on_shift_mousewheel)
         self.canvas.bind("<Button-4>", self._on_mousewheel)
@@ -248,18 +253,55 @@ class StrategyCard(ttk.Frame):
         )
         self.footer.pack(fill="x", pady=(8, 0))
 
+    def _activate_mousewheel(self, _event=None) -> None:
+        """指针进入散列表区域时接管全局滚轮，支持触控板。"""
+        if self._wheel_bound:
+            return
+        self.canvas.bind_all("<MouseWheel>", self._on_mousewheel)
+        self.canvas.bind_all("<Shift-MouseWheel>", self._on_shift_mousewheel)
+        self.canvas.bind_all("<Button-4>", self._on_mousewheel)
+        self.canvas.bind_all("<Button-5>", self._on_mousewheel)
+        self._wheel_bound = True
+
+    def _deactivate_mousewheel(self, event=None) -> None:
+        """指针离开散列表区域时释放全局滚轮，避免影响其他控件。"""
+        if not self._wheel_bound:
+            return
+        # Leave 可能冒泡到子项；仅当指针真正离开卡片区域时解绑
+        if event is not None:
+            widget = event.widget.winfo_containing(event.x_root, event.y_root)
+            if widget is not None and str(widget).startswith(str(self)):
+                return
+        self.canvas.unbind_all("<MouseWheel>")
+        self.canvas.unbind_all("<Shift-MouseWheel>")
+        self.canvas.unbind_all("<Button-4>")
+        self.canvas.unbind_all("<Button-5>")
+        self._wheel_bound = False
+
+    @staticmethod
+    def _wheel_delta(event) -> int:
+        """统一 Linux 按键滚轮与 macOS/Windows 触控板 delta。"""
+        num = getattr(event, "num", None)
+        if num == 5:
+            return 1
+        if num == 4:
+            return -1
+        raw = int(getattr(event, "delta", 0) or 0)
+        if raw == 0:
+            return 0
+        if abs(raw) >= 120:
+            return int(-raw / 120)
+        return -1 if raw > 0 else 1
+
     def _on_mousewheel(self, event) -> None:
-        if getattr(event, "num", None) == 5:
-            delta = 1
-        elif getattr(event, "num", None) == 4:
-            delta = -1
-        else:
-            delta = -1 if getattr(event, "delta", 0) > 0 else 1
-        self.canvas.yview_scroll(delta, "units")
+        delta = self._wheel_delta(event)
+        if delta:
+            self.canvas.yview_scroll(delta, "units")
 
     def _on_shift_mousewheel(self, event) -> None:
-        delta = -1 if getattr(event, "delta", 0) > 0 else 1
-        self.canvas.xview_scroll(delta, "units")
+        delta = self._wheel_delta(event)
+        if delta:
+            self.canvas.xview_scroll(delta, "units")
 
     def render(self, snapshot) -> None:
         self.canvas.delete("all")
@@ -769,6 +811,7 @@ class DeviceSystemApp(tk.Tk):
             self.refresh()
         except Exception as error:
             messagebox.showerror("导入失败", str(error), parent=self)
+            self.refresh()
 
     def on_export(self) -> None:
         path = filedialog.asksaveasfilename(
