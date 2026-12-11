@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from .config import HASH_FUNCTIONS
@@ -1151,22 +1152,12 @@ class DeviceSystemApp(tk.Tk):
         header = tk.Frame(self, bg=COLOR_HEADER, height=78)
         header.pack(fill="x")
         header.pack_propagate(False)
-        logo = tk.Canvas(header, width=52, height=52, bg=COLOR_HEADER, highlightthickness=0)
-        logo.pack(side="left", padx=(18, 8), pady=12)
-        logo.create_oval(4, 4, 48, 48, outline="#FFFFFF", width=2)
-        logo.create_text(26, 26, text="南邮", fill="#FFFFFF", font=("PingFang SC", 11, "bold"))
-        school = tk.Frame(header, bg=COLOR_HEADER)
-        school.pack(side="left")
-        tk.Label(school, text="南京邮电大学", bg=COLOR_HEADER, fg="#FFFFFF", font=("PingFang SC", 12, "bold")).pack(
-            anchor="w"
-        )
+        image_path = Path(__file__).with_name("assets") / "njupt-header.png"
+        self._school_brand_image = tk.PhotoImage(master=self, file=str(image_path))
         tk.Label(
-            school,
-            text="NANJING UNIVERSITY OF POSTS AND TELECOMMUNICATIONS",
-            bg=COLOR_HEADER,
-            fg="#B8C7DC",
-            font=("Helvetica", 7),
-        ).pack(anchor="w")
+            header, image=self._school_brand_image, bg="#F3F6FB",
+            borderwidth=0, highlightthickness=0, padx=8, pady=2,
+        ).pack(side="left", padx=(18, 8))
         title_box = tk.Frame(header, bg=COLOR_HEADER)
         title_box.pack(side="left", expand=True)
         tk.Label(
