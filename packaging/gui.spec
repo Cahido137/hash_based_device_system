@@ -13,7 +13,7 @@ a = Analysis(
     [os.path.join(spec_dir, 'run_gui.py')],
     pathex=[repo_root],
     binaries=[],
-    datas=[(os.path.join(repo_root, 'device_system', 'assets', 'njupt-header.png'), 'device_system/assets')],
+    datas=[(os.path.join(repo_root, 'device_system', 'assets'), 'device_system/assets')],
     hiddenimports=collect_submodules('device_system'),
     hookspath=[],
     hooksconfig={},

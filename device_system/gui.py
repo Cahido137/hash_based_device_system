@@ -1152,12 +1152,27 @@ class DeviceSystemApp(tk.Tk):
         header = tk.Frame(self, bg=COLOR_HEADER, height=78)
         header.pack(fill="x")
         header.pack_propagate(False)
-        image_path = Path(__file__).with_name("assets") / "njupt-header.png"
-        self._school_brand_image = tk.PhotoImage(master=self, file=str(image_path))
+        brand = tk.Frame(header, bg=COLOR_HEADER)
+        brand.pack(side="left", padx=(26, 0))
+        assets = Path(__file__).with_name("assets")
+        self._school_emblem_image = tk.PhotoImage(master=self, file=str(assets / "njupt-emblem-white.png"))
         tk.Label(
-            header, image=self._school_brand_image, bg="#F3F6FB",
-            borderwidth=0, highlightthickness=0, padx=8, pady=2,
-        ).pack(side="left", padx=(18, 8))
+            brand, image=self._school_emblem_image, bg=COLOR_HEADER,
+            borderwidth=0, highlightthickness=0,
+        ).pack(side="left", padx=(0, 10))
+        school_names = tk.Frame(brand, bg=COLOR_HEADER)
+        school_names.pack(side="left")
+        self._school_name_image = tk.PhotoImage(master=self, file=str(assets / "njupt-name-zh.png"))
+        tk.Label(
+            school_names, text="南京邮电大学", image=self._school_name_image, bg=COLOR_HEADER,
+            borderwidth=0, highlightthickness=0,
+        ).pack(anchor="w")
+        tk.Label(
+            school_names, text="Nanjing University of Posts\nand Telecommunications",
+            justify="left", font=("Arial", -12), fg="#EDF4FF", bg=COLOR_HEADER,
+            borderwidth=0, highlightthickness=0, padx=0, pady=0,
+        ).pack(anchor="w")
+        tk.Frame(header, width=1, height=52, bg="#A4B7CF").pack(side="left", padx=(38, 16))
         title_box = tk.Frame(header, bg=COLOR_HEADER)
         title_box.pack(side="left", expand=True)
         tk.Label(
