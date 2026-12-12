@@ -301,15 +301,132 @@ class DualHashController:
         """按插入顺序返回当前全部设备。"""
         return [self._devices[device_id] for device_id in self._order]
 
+    def conflict_device_count(self) -> int:
+        """统计因散列地址冲突而需额外处理的设备数。
+
+        同一初始地址上，首个设备不计冲突，其后每个设备计 1。
+        """
+        home_counts: dict[int, int] = {}
+        hash_fn = HASH_FUNCTIONS[self.hash_name]
+        for device_id in self._order:
+            home = hash_fn(device_id, self.capacity)
+            home_counts[home] = home_counts.get(home, 0) + 1
+        return sum(max(0, count - 1) for count in home_counts.values())
+
+    def _chain_buckets(self, highlight: Trace | None) -> list[BucketView]:
+        visited: set[int] = set()
+        hit_id = None
+        if highlight is not None and highlight.steps:
+            for address, device_id, state in highlight.steps:
+                if state == "occupied" and device_id is not None:
+                    visited.add(device_id)
+            last = highlight.steps[-1]
+            if last[2] == "occupied" and self._last_found:
+                hit_id = last[1]
+                visited.discard(hit_id)
+        views: list[BucketView] = []
+        table = self.chain.table
+        for address, head in enumerate(table.buckets):
+            ids: list[int] = []
+            states: list[str] = []
+            node = head
+            while node is not None:
+                device_id = node.device.id
+                ids.append(device_id)
+                if hit_id is not None and device_id == hit_id:
+                    states.append("hit")
+                elif device_id in visited:
+                    states.append("visited")
+                else:
+                    states.append("normal")
+                node = node.next
+            views.append(BucketView(address, ids, states))
+        return views
+
+    def _linear_buckets(self, highlight: Trace | None) -> list[BucketView]:
+        visited_addresses: set[int] = set()
+        hit_address = None
+        if highlight is not None and highlight.steps:
+            for address, device_id, state in highlight.steps:
+                visited_addresses.add(address)
+            last = highlight.steps[-1]
+            if self._last_found and last[2] == "occupied":
+                hit_address = last[0]
+                visited_addresses.discard(hit_address)
+        views: list[BucketView] = []
+        for address, entry in enumerate(self.linear.table.slots):
+            if isinstance(entry, Device):
+                ids = [entry.id]
+                if hit_address is not None and address == hit_address:
+                    states = ["hit"]
+                elif address in visited_addresses:
+                    states = ["visited"]
+                else:
+                    states = ["normal"]
+            elif isinstance(entry, Tombstone) or entry is DELETED:
+                ids = []
+                states = ["deleted"]
+            else:
+                ids = []
+                states = ["empty"]
+            views.append(BucketView(address, ids, states))
+        return views
+
+    def _snapshot(
+        self,
+        name: str,
+        service: DeviceService,
+        buckets: list[BucketView],
+        trace: Trace | None,
+    ) -> StrategySnapshot:
+        device = None
+        found = self._last_found
+        hit_id = None
+        hit_address = None
+        search_count = None
+        visited_ids: list[int] = []
+        if trace is not None:
+            search_count = len(trace.steps)
+            for address, device_id, state in trace.steps:
+                if state == "occupied" and device_id is not None:
+                    visited_ids.append(device_id)
+            if found and trace.steps:
+                hit_address = trace.steps[-1][0]
+                hit_id = trace.steps[-1][1]
+                if hit_id is not None:
+                    device = service.find(hit_id)
+        capacity = service.table.capacity
+        size = service.table.size
+        return StrategySnapshot(
+            name=name,
+            capacity=capacity,
+            size=size,
+            load_factor=size / capacity if capacity else 0.0,
+            buckets=buckets,
+            search_count=search_count,
+            visited_ids=visited_ids,
+            hit_id=hit_id,
+            hit_address=hit_address,
+            found=found,
+            device=device,
+        )
+
     def snapshot(self) -> ComparisonState:
-        """占位快照，后续提交补齐冲突统计与桶视图。"""
-        empty_c = StrategySnapshot("拉链法", self.capacity, 0, 0.0, [])
-        empty_l = StrategySnapshot("线性探测", self.capacity, 0, 0.0, [])
+        """生成界面刷新所需的双表对比快照。"""
+        chain_buckets = self._chain_buckets(self._last_chain_trace)
+        linear_buckets = self._linear_buckets(self._last_linear_trace)
+        chain = self._snapshot("拉链法", self.chain, chain_buckets, self._last_chain_trace)
+        linear = self._snapshot("线性探测法", self.linear, linear_buckets, self._last_linear_trace)
+        result = None
+        if self._last_found and self._last_key is not None:
+            result = self._devices.get(self._last_key)
         return ComparisonState(
-            self.hash_label,
-            self.capacity,
-            list(self._order),
-            empty_c,
-            empty_l,
-            0,
+            hash_label=self.hash_label,
+            capacity=self.capacity,
+            input_ids=list(self._order),
+            chain=chain,
+            linear=linear,
+            conflict_devices=self.conflict_device_count(),
+            last_result=result,
+            last_success=self._last_found,
         )
