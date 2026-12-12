@@ -154,3 +154,55 @@ def test_cli_gui_flag_help():
     finally:
         sys.stdout = old
     assert "--gui" in buffer.getvalue()
+
+
+def test_snapshot_exposes_all_capacity_buckets(controller: DualHashController):
+    for device_id in range(10):
+        controller.insert(device_id * 10 + 1)
+    state = controller.snapshot()
+    assert len(state.chain.buckets) == controller.capacity
+    assert len(state.linear.buckets) == controller.capacity
+    assert [b.address for b in state.chain.buckets] == list(range(controller.capacity))
+    assert [b.address for b in state.linear.buckets] == list(range(controller.capacity))
+
+
+def test_table_content_height_covers_all_rows():
+    from device_system.gui import TABLE_ROW_HEIGHT, table_content_height, table_row_top
+
+    assert table_content_height(10) > table_content_height(8)
+    assert table_row_top(9) == table_row_top(0) + 9 * TABLE_ROW_HEIGHT
+    # 视口高度约 260 时，地址 9 必须落在可滚动内容区内
+    assert table_row_top(9) + TABLE_ROW_HEIGHT <= table_content_height(10)
+
+
+def test_strategy_card_renders_all_addresses_without_truncation(controller: DualHashController):
+    pytest.importorskip("tkinter")
+    import tkinter as tk
+
+    from device_system.gui import StrategyCard, table_content_height, table_row_top
+
+    for device_id in (1, 11, 21, 31, 41, 51, 61, 71, 81, 91):
+        controller.insert(device_id)
+    state = controller.snapshot()
+    assert len(state.chain.buckets) == 10
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        card = StrategyCard(root, "拉链法", chain_mode=True)
+        card.canvas.configure(width=360, height=260)
+        card.render(state.chain)
+        scroll = str(card.canvas.cget("scrollregion"))
+        parts = [float(p) for p in scroll.split()]
+        assert len(parts) == 4
+        content_bottom = parts[3]
+        assert content_bottom >= table_content_height(10)
+        assert table_row_top(9) < content_bottom
+        # 旧实现只画 8 行时内容高度会停在地址 7 附近
+        assert content_bottom > table_row_top(8)
+        assert card.v_scroll.winfo_exists()
+        assert card.h_scroll.winfo_exists()
+        assert card.footer.winfo_manager() == "pack"
+        assert card.footer.cget("text").startswith("查找次数")
+    finally:
+        root.destroy()
