@@ -1,0 +1,675 @@
+"""基于散列表的海量物联网设备信息检索系统 · 图形界面。
+
+布局对齐课程设计稿：顶栏南邮标识与标题、左侧导航、散列表构建页双栏
+对比拉链法与线性探测法，并提供设备管理、设备检索与性能分析页。
+"""
+
+from __future__ import annotations
+
+import argparse
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+from .config import HASH_FUNCTIONS
+from .gui_controller import STATUS_LABELS, ComparisonState, DualHashController
+from .model import Device, Status
+
+
+# 设计稿配色
+COLOR_HEADER = "#002D62"
+COLOR_NAV_BG = "#E8EEF5"
+COLOR_NAV_ACTIVE = "#1ABC9C"
+COLOR_BG = "#F3F5F8"
+COLOR_CARD = "#FFFFFF"
+COLOR_ORANGE = "#FF9800"
+COLOR_GREEN = "#4CAF50"
+COLOR_GREEN_SOFT = "#E8F5E9"
+COLOR_TEXT = "#1F2A37"
+COLOR_MUTED = "#6B7C93"
+COLOR_BORDER = "#D5DDE8"
+COLOR_PRIMARY_BTN = "#0B3A6E"
+
+
+NAV_ITEMS = (
+    ("devices", "设备管理", "🖥"),
+    ("hash", "散列表构建", "▦"),
+    ("search", "设备检索", "🔍"),
+    ("perf", "性能分析", "📊"),
+)
+
+
+class HashBuildView(ttk.Frame):
+    """散列表构建页：控件栏 + 拉链/线性双栏 + 结果与冲突分析。"""
+
+    def __init__(self, master, app: "DeviceSystemApp"):
+        super().__init__(master, style="Content.TFrame")
+        self.app = app
+        self._build()
+
+    def _build(self) -> None:
+        toolbar = ttk.Frame(self, style="Card.TFrame", padding=(16, 12))
+        toolbar.pack(fill="x", padx=16, pady=(16, 8))
+
+        ttk.Label(toolbar, text="散列函数", style="FieldLabel.TLabel").grid(row=0, column=0, sticky="w")
+        self.hash_var = tk.StringVar()
+        self.hash_combo = ttk.Combobox(
+            toolbar,
+            textvariable=self.hash_var,
+            values=["remainder · 除留余数", "folding · 折叠法"],
+            state="readonly",
+            width=22,
+        )
+        self.hash_combo.grid(row=1, column=0, sticky="w", padx=(0, 12))
+        self.hash_combo.bind("<<ComboboxSelected>>", lambda _e: self.app.apply_hash_config())
+
+        ttk.Label(toolbar, text="表容量", style="FieldLabel.TLabel").grid(row=0, column=1, sticky="w")
+        self.capacity_var = tk.StringVar(value="10")
+        ttk.Entry(toolbar, textvariable=self.capacity_var, width=8).grid(row=1, column=1, sticky="w", padx=(0, 12))
+
+        ttk.Label(toolbar, text="设备编号", style="FieldLabel.TLabel").grid(row=0, column=2, sticky="w")
+        self.device_id_var = tk.StringVar(value="121")
+        ttk.Entry(toolbar, textvariable=self.device_id_var, width=10).grid(row=1, column=2, sticky="w", padx=(0, 12))
+
+        btn_row = ttk.Frame(toolbar, style="Card.TFrame")
+        btn_row.grid(row=1, column=3, sticky="e")
+        ttk.Button(btn_row, text="查找", style="Primary.TButton", command=self.app.on_find).pack(side="left", padx=4)
+        ttk.Button(btn_row, text="插入", style="Outline.TButton", command=self.app.on_insert).pack(side="left", padx=4)
+        ttk.Button(btn_row, text="删除", style="Outline.TButton", command=self.app.on_delete).pack(side="left", padx=4)
+        ttk.Button(btn_row, text="批量导入", style="Outline.TButton", command=self.app.on_import).pack(side="left", padx=4)
+        ttk.Button(btn_row, text="应用配置", style="Outline.TButton", command=self.app.apply_hash_config).pack(
+            side="left", padx=4
+        )
+
+        toolbar.columnconfigure(3, weight=1)
+
+        self.input_label = ttk.Label(self, text="输入数据：", style="Muted.TLabel")
+        self.input_label.pack(anchor="w", padx=24, pady=(0, 8))
+
+        mid = ttk.Frame(self, style="Content.TFrame")
+        mid.pack(fill="both", expand=True, padx=16, pady=4)
+        mid.columnconfigure(0, weight=1, uniform="tables")
+        mid.columnconfigure(1, weight=1, uniform="tables")
+        mid.rowconfigure(0, weight=1)
+
+        self.chain_card = StrategyCard(mid, "拉链法", chain_mode=True)
+        self.chain_card.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        self.linear_card = StrategyCard(mid, "线性探测法", chain_mode=False)
+        self.linear_card.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+
+        bottom = ttk.Frame(self, style="Content.TFrame")
+        bottom.pack(fill="both", expand=False, padx=16, pady=(8, 16))
+        bottom.columnconfigure(0, weight=3)
+        bottom.columnconfigure(1, weight=2)
+
+        result_card = ttk.Frame(bottom, style="Card.TFrame", padding=12)
+        result_card.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        ttk.Label(result_card, text="设备检索结果", style="CardTitle.TLabel").pack(anchor="w", pady=(0, 8))
+        columns = ("id", "name", "type", "status")
+        self.result_tree = ttk.Treeview(
+            result_card, columns=columns, show="headings", height=4, style="Result.Treeview"
+        )
+        headings = {"id": "设备编号", "name": "设备名称", "type": "设备类型", "status": "运行状态"}
+        widths = {"id": 90, "name": 140, "type": 120, "status": 90}
+        for key in columns:
+            self.result_tree.heading(key, text=headings[key])
+            self.result_tree.column(key, width=widths[key], anchor="center")
+        self.result_tree.pack(fill="both", expand=True)
+
+        analysis = ttk.Frame(bottom, style="Card.TFrame", padding=12)
+        analysis.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+        ttk.Label(analysis, text="冲突处理分析", style="CardTitle.TLabel").pack(anchor="w", pady=(0, 8))
+        metrics = ttk.Frame(analysis, style="Card.TFrame")
+        metrics.pack(fill="x")
+        self.load_factor_var = tk.StringVar(value="—")
+        self.conflict_var = tk.StringVar(value="—")
+        self.success_var = tk.StringVar(value="等待检索")
+        self._metric(metrics, "装填因子", self.load_factor_var, COLOR_NAV_ACTIVE).pack(side="left", padx=(0, 16))
+        self._metric(metrics, "插入冲突设备数", self.conflict_var, COLOR_ORANGE).pack(side="left", padx=(0, 16))
+        success = tk.Label(
+            metrics,
+            textvariable=self.success_var,
+            bg=COLOR_GREEN_SOFT,
+            fg=COLOR_GREEN,
+            font=("PingFang SC", 12, "bold"),
+            padx=14,
+            pady=10,
+        )
+        success.pack(side="right")
+        ttk.Label(
+            analysis,
+            text="ℹ 相同散列地址，不同冲突处理策略",
+            style="Muted.TLabel",
+        ).pack(anchor="w", pady=(12, 0))
+
+    def _metric(self, parent, title: str, variable: tk.StringVar, color: str) -> ttk.Frame:
+        box = ttk.Frame(parent, style="Card.TFrame")
+        ttk.Label(box, text=title, style="FieldLabel.TLabel").pack(anchor="w")
+        tk.Label(box, textvariable=variable, fg=color, bg=COLOR_CARD, font=("Helvetica", 20, "bold")).pack(
+            anchor="w"
+        )
+        return box
+
+    def sync_controls(self, state: ComparisonState) -> None:
+        label = "remainder · 除留余数" if self.app.controller.hash_name == "remainder" else "folding · 折叠法"
+        self.hash_var.set(label)
+        self.capacity_var.set(str(state.capacity))
+        ids = "、".join(str(i) for i in state.input_ids) if state.input_ids else "（空）"
+        self.input_label.configure(text=f"输入数据：{ids}")
+
+    def render(self, state: ComparisonState) -> None:
+        self.sync_controls(state)
+        self.chain_card.render(state.chain)
+        self.linear_card.render(state.linear)
+        for item in self.result_tree.get_children():
+            self.result_tree.delete(item)
+        if state.last_result is not None:
+            device = state.last_result
+            status = STATUS_LABELS.get(device.status, device.status.value)
+            self.result_tree.insert(
+                "",
+                "end",
+                values=(device.id, device.name, device.device_type, status),
+                tags=("online",) if device.status == Status.online else (),
+            )
+            self.result_tree.tag_configure("online", foreground=COLOR_GREEN)
+        self.load_factor_var.set(f"{state.chain.load_factor:.2f}")
+        self.conflict_var.set(str(state.conflict_devices))
+        if state.last_success is True:
+            self.success_var.set("✓ 检索成功")
+        elif state.last_success is False:
+            self.success_var.set("未找到设备")
+        else:
+            self.success_var.set("等待检索")
+
+
+class StrategyCard(ttk.Frame):
+    """单侧策略可视化卡片（框架占位，下一提交补齐绘制）。"""
+
+    def __init__(self, master, title: str, chain_mode: bool):
+        super().__init__(master, style="Card.TFrame", padding=12)
+        self.chain_mode = chain_mode
+        ttk.Label(self, text=title, style="CardTitle.TLabel").pack(anchor="w", pady=(0, 8))
+        self.canvas = tk.Canvas(self, bg=COLOR_CARD, highlightthickness=0, height=260)
+        self.canvas.pack(fill="both", expand=True)
+        self.footer = tk.Label(
+            self,
+            text="查找次数：—",
+            bg=COLOR_GREEN_SOFT,
+            fg="#2E7D32",
+            font=("PingFang SC", 11),
+            anchor="w",
+            padx=10,
+            pady=6,
+        )
+        self.footer.pack(fill="x", pady=(8, 0))
+
+    def render(self, snapshot) -> None:
+        self.canvas.delete("all")
+        self.footer.configure(text="查找次数：—")
+
+
+class DeviceManageView(ttk.Frame):
+    """设备管理页：增删改查列表。"""
+
+    def __init__(self, master, app: "DeviceSystemApp"):
+        super().__init__(master, style="Content.TFrame")
+        self.app = app
+        form = ttk.Frame(self, style="Card.TFrame", padding=16)
+        form.pack(fill="x", padx=16, pady=16)
+        self.vars = {
+            "id": tk.StringVar(),
+            "name": tk.StringVar(value="温湿度传感器"),
+            "region": tk.StringVar(value="默认区域"),
+            "device_type": tk.StringVar(value="环境监测"),
+            "status": tk.StringVar(value="online"),
+        }
+        labels = [("id", "设备编号"), ("name", "设备名称"), ("region", "区域"), ("device_type", "设备类型")]
+        for col, (key, label) in enumerate(labels):
+            ttk.Label(form, text=label, style="FieldLabel.TLabel").grid(row=0, column=col, sticky="w", padx=4)
+            ttk.Entry(form, textvariable=self.vars[key], width=16).grid(row=1, column=col, sticky="w", padx=4)
+        ttk.Label(form, text="运行状态", style="FieldLabel.TLabel").grid(row=0, column=4, sticky="w", padx=4)
+        ttk.Combobox(
+            form,
+            textvariable=self.vars["status"],
+            values=[s.value for s in Status],
+            state="readonly",
+            width=12,
+        ).grid(row=1, column=4, sticky="w", padx=4)
+        actions = ttk.Frame(form, style="Card.TFrame")
+        actions.grid(row=1, column=5, padx=8)
+        ttk.Button(actions, text="新增", style="Primary.TButton", command=self._add).pack(side="left", padx=3)
+        ttk.Button(actions, text="更新", style="Outline.TButton", command=self._update).pack(side="left", padx=3)
+        ttk.Button(actions, text="删除", style="Outline.TButton", command=self._delete).pack(side="left", padx=3)
+        ttk.Button(actions, text="导出 CSV", style="Outline.TButton", command=self.app.on_export).pack(
+            side="left", padx=3
+        )
+
+        table_card = ttk.Frame(self, style="Card.TFrame", padding=12)
+        table_card.pack(fill="both", expand=True, padx=16, pady=(0, 16))
+        columns = ("id", "name", "region", "device_type", "status")
+        self.tree = ttk.Treeview(table_card, columns=columns, show="headings")
+        headings = {
+            "id": "编号",
+            "name": "名称",
+            "region": "区域",
+            "device_type": "类型",
+            "status": "状态",
+        }
+        for key in columns:
+            self.tree.heading(key, text=headings[key])
+            self.tree.column(key, width=110, anchor="center")
+        self.tree.pack(fill="both", expand=True)
+        self.tree.bind("<<TreeviewSelect>>", self._on_select)
+
+    def _parse_device(self) -> Device:
+        return Device(
+            int(self.vars["id"].get().strip()),
+            self.vars["name"].get(),
+            self.vars["region"].get(),
+            self.vars["device_type"].get(),
+            Status(self.vars["status"].get()),
+        )
+
+    def _add(self) -> None:
+        try:
+            device = self._parse_device()
+            self.app.controller.insert(
+                device.id, device.name, device.region, device.device_type, device.status.value
+            )
+            self.app.refresh()
+        except Exception as error:
+            messagebox.showerror("新增失败", str(error), parent=self)
+
+    def _update(self) -> None:
+        try:
+            self.app.controller.update(self._parse_device())
+            self.app.refresh()
+        except Exception as error:
+            messagebox.showerror("更新失败", str(error), parent=self)
+
+    def _delete(self) -> None:
+        try:
+            self.app.controller.delete(int(self.vars["id"].get().strip()))
+            self.app.refresh()
+        except Exception as error:
+            messagebox.showerror("删除失败", str(error), parent=self)
+
+    def _on_select(self, _event=None) -> None:
+        selected = self.tree.selection()
+        if not selected:
+            return
+        values = self.tree.item(selected[0], "values")
+        self.vars["id"].set(values[0])
+        self.vars["name"].set(values[1])
+        self.vars["region"].set(values[2])
+        self.vars["device_type"].set(values[3])
+        reverse = {label: status.value for status, label in STATUS_LABELS.items()}
+        self.vars["status"].set(reverse.get(values[4], values[4]))
+
+    def render(self, state: ComparisonState) -> None:
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        for device in self.app.controller.list_devices():
+            self.tree.insert(
+                "",
+                "end",
+                values=(
+                    device.id,
+                    device.name,
+                    device.region,
+                    device.device_type,
+                    STATUS_LABELS.get(device.status, device.status.value),
+                ),
+            )
+
+
+class SearchView(ttk.Frame):
+    """设备检索页：组合条件检索。"""
+
+    def __init__(self, master, app: "DeviceSystemApp"):
+        super().__init__(master, style="Content.TFrame")
+        self.app = app
+        card = ttk.Frame(self, style="Card.TFrame", padding=16)
+        card.pack(fill="x", padx=16, pady=16)
+        self.name_var = tk.StringVar()
+        self.region_var = tk.StringVar()
+        self.type_var = tk.StringVar()
+        for col, (label, var) in enumerate(
+            (("名称", self.name_var), ("区域", self.region_var), ("类型", self.type_var))
+        ):
+            ttk.Label(card, text=label, style="FieldLabel.TLabel").grid(row=0, column=col, sticky="w", padx=4)
+            ttk.Entry(card, textvariable=var, width=18).grid(row=1, column=col, sticky="w", padx=4)
+        ttk.Button(card, text="检索", style="Primary.TButton", command=self._search).grid(
+            row=1, column=3, padx=8
+        )
+        ttk.Button(card, text="按编号查找", style="Outline.TButton", command=self._find_id).grid(
+            row=1, column=4, padx=4
+        )
+        self.id_var = tk.StringVar()
+        ttk.Entry(card, textvariable=self.id_var, width=10).grid(row=1, column=5, padx=4)
+
+        table_card = ttk.Frame(self, style="Card.TFrame", padding=12)
+        table_card.pack(fill="both", expand=True, padx=16, pady=(0, 16))
+        columns = ("id", "name", "region", "device_type", "status")
+        self.tree = ttk.Treeview(table_card, columns=columns, show="headings")
+        for key, text in zip(
+            columns, ("编号", "名称", "区域", "类型", "状态"), strict=True
+        ):
+            self.tree.heading(key, text=text)
+            self.tree.column(key, width=110, anchor="center")
+        self.tree.pack(fill="both", expand=True)
+        self.hint = ttk.Label(table_card, text="", style="Muted.TLabel")
+        self.hint.pack(anchor="w", pady=(8, 0))
+
+    def _search(self) -> None:
+        criteria = {}
+        if self.name_var.get().strip():
+            criteria["name"] = self.name_var.get().strip()
+        if self.region_var.get().strip():
+            criteria["region"] = self.region_var.get().strip()
+        if self.type_var.get().strip():
+            criteria["device_type"] = self.type_var.get().strip()
+        try:
+            rows = self.app.controller.search(**criteria)
+        except Exception as error:
+            messagebox.showerror("检索失败", str(error), parent=self)
+            return
+        self._fill(rows)
+        self.hint.configure(text=f"共 {len(rows)} 条匹配")
+
+    def _find_id(self) -> None:
+        try:
+            device_id = int(self.id_var.get().strip())
+            device, _, _ = self.app.controller.find(device_id)
+            self.app.refresh()
+            self._fill([device] if device else [])
+            self.hint.configure(text="命中 1 条" if device else "未找到设备")
+            self.app.show_page("hash")
+        except Exception as error:
+            messagebox.showerror("查找失败", str(error), parent=self)
+
+    def _fill(self, rows: list[Device]) -> None:
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        for device in rows:
+            self.tree.insert(
+                "",
+                "end",
+                values=(
+                    device.id,
+                    device.name,
+                    device.region,
+                    device.device_type,
+                    STATUS_LABELS.get(device.status, device.status.value),
+                ),
+            )
+
+    def render(self, state: ComparisonState) -> None:
+        if not self.tree.get_children():
+            self._fill(self.app.controller.list_devices())
+            self.hint.configure(text=f"当前共 {len(state.input_ids)} 台设备")
+
+
+class PerfView(ttk.Frame):
+    """性能分析页：对比两套策略的装填与冲突。"""
+
+    def __init__(self, master, app: "DeviceSystemApp"):
+        super().__init__(master, style="Content.TFrame")
+        self.app = app
+        card = ttk.Frame(self, style="Card.TFrame", padding=16)
+        card.pack(fill="both", expand=True, padx=16, pady=16)
+        ttk.Label(card, text="性能分析", style="CardTitle.TLabel").pack(anchor="w")
+        self.summary = ttk.Label(card, text="", style="Muted.TLabel", justify="left")
+        self.summary.pack(anchor="w", pady=12)
+        self.canvas = tk.Canvas(card, bg=COLOR_CARD, highlightthickness=0, height=220)
+        self.canvas.pack(fill="both", expand=True)
+        ttk.Button(card, text="重新统计", style="Primary.TButton", command=self.app.refresh).pack(
+            anchor="e", pady=(12, 0)
+        )
+
+    def render(self, state: ComparisonState) -> None:
+        text = (
+            f"散列函数：{state.hash_label}\n"
+            f"表容量：{state.capacity}\n"
+            f"设备数：{len(state.input_ids)}\n"
+            f"拉链法装填因子：{state.chain.load_factor:.3f}\n"
+            f"线性探测装填因子：{state.linear.load_factor:.3f}\n"
+            f"插入冲突设备数：{state.conflict_devices}\n"
+        )
+        if state.chain.search_count is not None:
+            text += (
+                f"最近查找次数（拉链法）：{state.chain.search_count}\n"
+                f"最近查找次数（线性探测）：{state.linear.search_count}\n"
+            )
+        self.summary.configure(text=text)
+        self.canvas.delete("all")
+        # 简单柱状：各地址链长 / 占用
+        width = max(self.canvas.winfo_width(), 480)
+        height = 200
+        base = height - 30
+        n = max(state.capacity, 1)
+        bar_w = max(12, min(36, (width - 40) // n - 4))
+        max_chain = max((len(b.device_ids) for b in state.chain.buckets), default=1) or 1
+        for i, bucket in enumerate(state.chain.buckets):
+            x = 30 + i * (bar_w + 4)
+            h = int((len(bucket.device_ids) / max_chain) * (height - 60))
+            self.canvas.create_rectangle(x, base - h, x + bar_w, base, fill=COLOR_NAV_ACTIVE, outline="")
+            self.canvas.create_text(x + bar_w / 2, base + 12, text=str(i), fill=COLOR_MUTED, font=("Helvetica", 8))
+        self.canvas.create_text(10, 16, text="拉链法各地址链长", anchor="w", fill=COLOR_TEXT)
+
+
+class DeviceSystemApp(tk.Tk):
+    """应用主窗口。"""
+
+    def __init__(self, controller: DualHashController):
+        super().__init__()
+        self.controller = controller
+        self.title("基于散列表的海量物联网设备信息检索系统")
+        self.geometry("1180x760")
+        self.minsize(980, 640)
+        self.configure(bg=COLOR_BG)
+        self._page = "hash"
+        self._frames: dict[str, ttk.Frame] = {}
+        self._nav_buttons: dict[str, tk.Label] = {}
+        self._init_style()
+        self._build_chrome()
+        self.refresh()
+
+    def _init_style(self) -> None:
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure("Content.TFrame", background=COLOR_BG)
+        style.configure("Card.TFrame", background=COLOR_CARD)
+        style.configure("Nav.TFrame", background=COLOR_NAV_BG)
+        style.configure("FieldLabel.TLabel", background=COLOR_CARD, foreground=COLOR_MUTED, font=("PingFang SC", 10))
+        style.configure("Muted.TLabel", background=COLOR_BG, foreground=COLOR_MUTED, font=("PingFang SC", 10))
+        style.configure("CardTitle.TLabel", background=COLOR_CARD, foreground=COLOR_TEXT, font=("PingFang SC", 13, "bold"))
+        style.configure("Primary.TButton", background=COLOR_PRIMARY_BTN, foreground="#FFFFFF", padding=(12, 6))
+        style.map("Primary.TButton", background=[("active", "#0A2F5A")])
+        style.configure("Outline.TButton", background="#FFFFFF", foreground=COLOR_PRIMARY_BTN, padding=(12, 6))
+        style.configure("Result.Treeview", rowheight=28, font=("PingFang SC", 10))
+        style.configure("Treeview", background=COLOR_CARD, fieldbackground=COLOR_CARD, foreground=COLOR_TEXT)
+
+    def _build_chrome(self) -> None:
+        header = tk.Frame(self, bg=COLOR_HEADER, height=78)
+        header.pack(fill="x")
+        header.pack_propagate(False)
+        logo = tk.Canvas(header, width=52, height=52, bg=COLOR_HEADER, highlightthickness=0)
+        logo.pack(side="left", padx=(18, 8), pady=12)
+        logo.create_oval(4, 4, 48, 48, outline="#FFFFFF", width=2)
+        logo.create_text(26, 26, text="南邮", fill="#FFFFFF", font=("PingFang SC", 11, "bold"))
+        school = tk.Frame(header, bg=COLOR_HEADER)
+        school.pack(side="left")
+        tk.Label(school, text="南京邮电大学", bg=COLOR_HEADER, fg="#FFFFFF", font=("PingFang SC", 12, "bold")).pack(
+            anchor="w"
+        )
+        tk.Label(
+            school,
+            text="NANJING UNIVERSITY OF POSTS AND TELECOMMUNICATIONS",
+            bg=COLOR_HEADER,
+            fg="#B8C7DC",
+            font=("Helvetica", 7),
+        ).pack(anchor="w")
+        title_box = tk.Frame(header, bg=COLOR_HEADER)
+        title_box.pack(side="left", expand=True)
+        tk.Label(
+            title_box,
+            text="基于散列表的海量物联网设备信息检索系统",
+            bg=COLOR_HEADER,
+            fg="#FFFFFF",
+            font=("PingFang SC", 18, "bold"),
+        ).pack()
+        tk.Label(
+            title_box,
+            text="Hash-based Massive IoT Device Retrieval System",
+            bg=COLOR_HEADER,
+            fg="#B8C7DC",
+            font=("Helvetica", 10),
+        ).pack()
+
+        body = ttk.Frame(self, style="Content.TFrame")
+        body.pack(fill="both", expand=True)
+        nav = ttk.Frame(body, style="Nav.TFrame", width=168)
+        nav.pack(side="left", fill="y")
+        nav.pack_propagate(False)
+        for key, label, icon in NAV_ITEMS:
+            item = tk.Label(
+                nav,
+                text=f"  {icon}  {label}",
+                anchor="w",
+                bg=COLOR_NAV_BG,
+                fg=COLOR_TEXT,
+                font=("PingFang SC", 12),
+                padx=12,
+                pady=14,
+                cursor="hand2",
+            )
+            item.pack(fill="x", padx=10, pady=6)
+            item.bind("<Button-1>", lambda _e, k=key: self.show_page(k))
+            self._nav_buttons[key] = item
+
+        content = ttk.Frame(body, style="Content.TFrame")
+        content.pack(side="left", fill="both", expand=True)
+        self._frames["hash"] = HashBuildView(content, self)
+        self._frames["devices"] = DeviceManageView(content, self)
+        self._frames["search"] = SearchView(content, self)
+        self._frames["perf"] = PerfView(content, self)
+        self.show_page("hash")
+
+    def show_page(self, key: str) -> None:
+        self._page = key
+        for name, frame in self._frames.items():
+            if name == key:
+                frame.pack(fill="both", expand=True)
+            else:
+                frame.pack_forget()
+        for name, button in self._nav_buttons.items():
+            if name == key:
+                button.configure(bg=COLOR_NAV_ACTIVE, fg="#FFFFFF")
+            else:
+                button.configure(bg=COLOR_NAV_BG, fg=COLOR_TEXT)
+        self.refresh()
+
+    def refresh(self) -> None:
+        state = self.controller.snapshot()
+        for frame in self._frames.values():
+            if hasattr(frame, "render"):
+                frame.render(state)
+
+    def _parse_device_id(self) -> int:
+        raw = self._frames["hash"].device_id_var.get().strip()
+        return int(raw)
+
+    def apply_hash_config(self) -> None:
+        try:
+            capacity = int(self._frames["hash"].capacity_var.get().strip())
+            selected = self._frames["hash"].hash_var.get()
+            hash_name = "folding" if selected.startswith("folding") else "remainder"
+            self.controller.configure(capacity=capacity, hash_name=hash_name)
+            self.refresh()
+        except Exception as error:
+            messagebox.showerror("配置失败", str(error), parent=self)
+
+    def on_find(self) -> None:
+        try:
+            device_id = self._parse_device_id()
+            self.controller.find(device_id)
+            self.refresh()
+        except Exception as error:
+            messagebox.showerror("查找失败", str(error), parent=self)
+
+    def on_insert(self) -> None:
+        try:
+            device_id = self._parse_device_id()
+            self.controller.insert(device_id)
+            self.refresh()
+        except Exception as error:
+            messagebox.showerror("插入失败", str(error), parent=self)
+
+    def on_delete(self) -> None:
+        try:
+            device_id = self._parse_device_id()
+            self.controller.delete(device_id)
+            self.refresh()
+        except Exception as error:
+            messagebox.showerror("删除失败", str(error), parent=self)
+
+    def on_import(self) -> None:
+        path = filedialog.askopenfilename(
+            parent=self,
+            title="批量导入 CSV",
+            filetypes=[("CSV", "*.csv"), ("全部文件", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            count = self.controller.import_csv(__import__("pathlib").Path(path))
+            messagebox.showinfo("导入完成", f"成功导入 {count} 台设备", parent=self)
+            self.refresh()
+        except Exception as error:
+            messagebox.showerror("导入失败", str(error), parent=self)
+
+    def on_export(self) -> None:
+        path = filedialog.asksaveasfilename(
+            parent=self,
+            title="导出 CSV",
+            defaultextension=".csv",
+            filetypes=[("CSV", "*.csv")],
+        )
+        if not path:
+            return
+        try:
+            self.controller.save_csv(__import__("pathlib").Path(path))
+            messagebox.showinfo("导出完成", "已保存当前数据集", parent=self)
+        except Exception as error:
+            messagebox.showerror("导出失败", str(error), parent=self)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="物联网设备散列表检索图形界面")
+    parser.add_argument("--capacity", type=int, default=10)
+    parser.add_argument("--hash", choices=list(HASH_FUNCTIONS), default="remainder")
+    parser.add_argument("--grow-at", type=float, default=None)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """启动图形界面。
+
+    Args:
+        argv: 可选启动参数。
+
+    Returns:
+        进程退出码。
+    """
+    options = build_parser().parse_args(argv)
+    controller = DualHashController(options.capacity, options.hash, options.grow_at)
+    app = DeviceSystemApp(controller)
+    app.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
