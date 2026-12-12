@@ -181,6 +181,30 @@ class HashBuildView(ttk.Frame):
             self.success_var.set("等待检索")
 
 
+TABLE_HEADER_Y = 18
+TABLE_START_Y = 40
+TABLE_ROW_HEIGHT = 36
+TABLE_BOTTOM_PAD = 12
+TABLE_VIEWPORT_HEIGHT = 260
+
+
+def table_content_height(bucket_count: int) -> int:
+    """计算散列表可视化内容高度，覆盖全部地址行。
+
+    Args:
+        bucket_count: 桶/地址数量。
+
+    Returns:
+        绘制全部地址所需的画布内容高度（像素）。
+    """
+    return TABLE_START_Y + max(bucket_count, 0) * TABLE_ROW_HEIGHT + TABLE_BOTTOM_PAD
+
+
+def table_row_top(index: int) -> int:
+    """返回第 index 个地址行的顶部 y 坐标。"""
+    return TABLE_START_Y + index * TABLE_ROW_HEIGHT
+
+
 class StrategyCard(ttk.Frame):
     """单侧策略可视化卡片。"""
 
@@ -188,8 +212,30 @@ class StrategyCard(ttk.Frame):
         super().__init__(master, style="Card.TFrame", padding=12)
         self.chain_mode = chain_mode
         ttk.Label(self, text=title, style="CardTitle.TLabel").pack(anchor="w", pady=(0, 8))
-        self.canvas = tk.Canvas(self, bg=COLOR_CARD, highlightthickness=0, height=260)
-        self.canvas.pack(fill="both", expand=True)
+
+        body = ttk.Frame(self, style="Card.TFrame")
+        body.pack(fill="both", expand=True)
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(0, weight=1)
+
+        self.canvas = tk.Canvas(
+            body,
+            bg=COLOR_CARD,
+            highlightthickness=0,
+            height=TABLE_VIEWPORT_HEIGHT,
+        )
+        self.v_scroll = ttk.Scrollbar(body, orient="vertical", command=self.canvas.yview)
+        self.h_scroll = ttk.Scrollbar(body, orient="horizontal", command=self.canvas.xview)
+        self.canvas.configure(yscrollcommand=self.v_scroll.set, xscrollcommand=self.h_scroll.set)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        self.v_scroll.grid(row=0, column=1, sticky="ns")
+        self.h_scroll.grid(row=1, column=0, sticky="ew")
+
+        self.canvas.bind("<MouseWheel>", self._on_mousewheel)
+        self.canvas.bind("<Shift-MouseWheel>", self._on_shift_mousewheel)
+        self.canvas.bind("<Button-4>", self._on_mousewheel)
+        self.canvas.bind("<Button-5>", self._on_mousewheel)
+
         self.footer = tk.Label(
             self,
             text="查找次数：—",
@@ -202,22 +248,56 @@ class StrategyCard(ttk.Frame):
         )
         self.footer.pack(fill="x", pady=(8, 0))
 
+    def _on_mousewheel(self, event) -> None:
+        if getattr(event, "num", None) == 5:
+            delta = 1
+        elif getattr(event, "num", None) == 4:
+            delta = -1
+        else:
+            delta = -1 if getattr(event, "delta", 0) > 0 else 1
+        self.canvas.yview_scroll(delta, "units")
+
+    def _on_shift_mousewheel(self, event) -> None:
+        delta = -1 if getattr(event, "delta", 0) > 0 else 1
+        self.canvas.xview_scroll(delta, "units")
+
     def render(self, snapshot) -> None:
         self.canvas.delete("all")
-        width = max(self.canvas.winfo_width(), 320)
-        header_y = 18
-        self.canvas.create_text(12, header_y, text="地址", anchor="w", fill=COLOR_MUTED, font=("PingFang SC", 10))
+        viewport_w = max(self.canvas.winfo_width(), 320)
+        self.canvas.create_text(
+            12,
+            TABLE_HEADER_Y,
+            text="地址",
+            anchor="w",
+            fill=COLOR_MUTED,
+            font=("PingFang SC", 10),
+        )
         right_title = "元素链表 (设备编号)" if self.chain_mode else "设备编号"
-        self.canvas.create_text(70, header_y, text=right_title, anchor="w", fill=COLOR_MUTED, font=("PingFang SC", 10))
-        y = 40
-        max_rows = min(len(snapshot.buckets), 8)
-        for index, bucket in enumerate(snapshot.buckets[:max_rows]):
-            self.canvas.create_text(24, y + 12, text=str(bucket.address), fill=COLOR_TEXT, font=("Helvetica", 11))
+        self.canvas.create_text(
+            70,
+            TABLE_HEADER_Y,
+            text=right_title,
+            anchor="w",
+            fill=COLOR_MUTED,
+            font=("PingFang SC", 10),
+        )
+        max_x = viewport_w
+        for index, bucket in enumerate(snapshot.buckets):
+            y = table_row_top(index)
+            self.canvas.create_text(
+                24,
+                y + 12,
+                text=str(bucket.address),
+                fill=COLOR_TEXT,
+                font=("Helvetica", 11),
+            )
             x = 70
             if not bucket.device_ids and (not bucket.states or bucket.states == ["empty"]):
                 self.canvas.create_text(x, y + 12, text="—", anchor="w", fill=COLOR_MUTED)
+                max_x = max(max_x, x + 24)
             elif bucket.states == ["deleted"]:
-                self._chip(x, y, "删除标记", "deleted")
+                chip_w = self._chip(x, y, "删除标记", "deleted")
+                max_x = max(max_x, x + chip_w + 16)
             else:
                 for offset, device_id in enumerate(bucket.device_ids):
                     state = bucket.states[offset] if offset < len(bucket.states) else "normal"
@@ -226,9 +306,9 @@ class StrategyCard(ttk.Frame):
                     if self.chain_mode and offset < len(bucket.device_ids) - 1:
                         self.canvas.create_text(x, y + 12, text="→", fill=COLOR_MUTED, font=("Helvetica", 12))
                         x += 16
-            y += 36
-        if len(snapshot.buckets) > max_rows:
-            self.canvas.create_text(24, y + 8, text="…", fill=COLOR_MUTED)
+                max_x = max(max_x, x + 16)
+        content_h = table_content_height(len(snapshot.buckets))
+        self.canvas.configure(scrollregion=(0, 0, max(max_x, viewport_w), content_h))
         if snapshot.search_count is None:
             self.footer.configure(text="查找次数：—")
         else:
@@ -465,8 +545,15 @@ class PerfView(ttk.Frame):
         ttk.Label(card, text="性能分析", style="CardTitle.TLabel").pack(anchor="w")
         self.summary = ttk.Label(card, text="", style="Muted.TLabel", justify="left")
         self.summary.pack(anchor="w", pady=12)
-        self.canvas = tk.Canvas(card, bg=COLOR_CARD, highlightthickness=0, height=220)
-        self.canvas.pack(fill="both", expand=True)
+        chart = ttk.Frame(card, style="Card.TFrame")
+        chart.pack(fill="both", expand=True)
+        chart.rowconfigure(0, weight=1)
+        chart.columnconfigure(0, weight=1)
+        self.canvas = tk.Canvas(chart, bg=COLOR_CARD, highlightthickness=0, height=220)
+        self.h_scroll = ttk.Scrollbar(chart, orient="horizontal", command=self.canvas.xview)
+        self.canvas.configure(xscrollcommand=self.h_scroll.set)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        self.h_scroll.grid(row=1, column=0, sticky="ew")
         ttk.Button(card, text="重新统计", style="Primary.TButton", command=self.app.refresh).pack(
             anchor="e", pady=(12, 0)
         )
@@ -487,18 +574,20 @@ class PerfView(ttk.Frame):
             )
         self.summary.configure(text=text)
         self.canvas.delete("all")
-        # 简单柱状：各地址链长 / 占用
-        width = max(self.canvas.winfo_width(), 480)
+        # 简单柱状：各地址链长 / 占用；横向可滚动浏览全部地址
+        viewport_w = max(self.canvas.winfo_width(), 480)
         height = 200
         base = height - 30
-        n = max(state.capacity, 1)
-        bar_w = max(12, min(36, (width - 40) // n - 4))
+        n = max(len(state.chain.buckets), state.capacity, 1)
+        bar_w = 24
         max_chain = max((len(b.device_ids) for b in state.chain.buckets), default=1) or 1
         for i, bucket in enumerate(state.chain.buckets):
             x = 30 + i * (bar_w + 4)
             h = int((len(bucket.device_ids) / max_chain) * (height - 60))
             self.canvas.create_rectangle(x, base - h, x + bar_w, base, fill=COLOR_NAV_ACTIVE, outline="")
             self.canvas.create_text(x + bar_w / 2, base + 12, text=str(i), fill=COLOR_MUTED, font=("Helvetica", 8))
+        content_w = max(viewport_w, 30 + n * (bar_w + 4) + 20)
+        self.canvas.configure(scrollregion=(0, 0, content_w, height))
         self.canvas.create_text(10, 16, text="拉链法各地址链长", anchor="w", fill=COLOR_TEXT)
 
 
