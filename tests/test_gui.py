@@ -280,31 +280,106 @@ def test_delete_keeps_dual_tables_and_list_synced(controller: DualHashController
     assert occupied_ids == [101, 121]
 
 
-def test_strategy_card_binds_mousewheel_helpers():
+def test_wheel_delta_macos_and_windows():
+    from device_system.gui import wheel_delta
+
+    assert wheel_delta(type("E", (), {"num": 4, "delta": 0})()) == -1
+    assert wheel_delta(type("E", (), {"num": 5, "delta": 0})()) == 1
+    assert wheel_delta(type("E", (), {"num": None, "delta": 120})()) == -1
+    assert wheel_delta(type("E", (), {"num": None, "delta": -240})()) == 2
+    # macOS 触控板常见 ±1，应按绝对值跟手
+    assert wheel_delta(type("E", (), {"num": None, "delta": 1})()) == -1
+    assert wheel_delta(type("E", (), {"num": None, "delta": -3})()) == 3
+
+
+def test_scrollable_frame_and_page_wheel_targets():
+    pytest.importorskip("tkinter")
+    import tkinter as tk
+    from tkinter import ttk
+
+    from device_system.gui import (
+        DeviceSystemApp,
+        HashBuildView,
+        ScrollableFrame,
+        StrategyCard,
+        resolve_wheel_target,
+        wheel_delta,
+    )
+    from device_system.gui_controller import DualHashController
+
+    app = DeviceSystemApp(DualHashController(capacity=8, hash_name="remainder"))
+    app.withdraw()
+    try:
+        host = ttk.Frame(app)
+        host.pack()
+        frame = ScrollableFrame(host)
+        frame.pack(fill="both", expand=True)
+        inner_label = tk.Label(frame.inner, text="content")
+        inner_label.pack()
+        frame.inner.update_idletasks()
+        frame.update_scrollregion()
+        assert frame.canvas.winfo_exists()
+        assert getattr(frame, "_wheel_target") is frame.canvas
+        assert getattr(frame.canvas, "_wheel_target") is frame.canvas
+        assert getattr(frame.v_scroll, "_wheel_target") is frame.canvas
+        assert frame.canvas.cget("scrollregion")
+
+        card = StrategyCard(host, "拉链法", chain_mode=True)
+        assert getattr(card, "_wheel_target") is card.canvas
+        assert getattr(card.canvas, "_wheel_target") is card.canvas
+        assert getattr(card.v_scroll, "_wheel_target") is card.canvas
+        assert getattr(card.h_scroll, "_wheel_target") is card.canvas
+        assert not hasattr(card, "_activate_mousewheel")
+        assert not hasattr(card, "_deactivate_mousewheel")
+
+        assert resolve_wheel_target(card.canvas) is card.canvas
+        assert resolve_wheel_target(card.v_scroll) is card.canvas
+        assert resolve_wheel_target(inner_label) is frame.canvas
+
+        tree = ttk.Treeview(frame.inner)
+        tree.pack()
+        assert resolve_wheel_target(tree) is None
+
+        hash_page = app._frames["hash"]
+        assert isinstance(hash_page, HashBuildView)
+        assert isinstance(hash_page.scroll, ScrollableFrame)
+        assert getattr(hash_page.scroll.canvas, "_wheel_target") is hash_page.scroll.canvas
+        for key in ("devices", "search", "perf"):
+            assert hasattr(app._frames[key], "scroll")
+            assert isinstance(app._frames[key].scroll, ScrollableFrame)
+
+        target = hash_page.chain_card.canvas
+        target.configure(scrollregion=(0, 0, 200, 2400))
+        before = float(target.yview()[0])
+        assert wheel_delta(type("E", (), {"num": 5, "delta": 0})()) == 1
+        target.yview_scroll(1, "units")
+        after = float(target.yview()[0])
+        assert after >= before
+
+        hash_page.scroll.update_scrollregion()
+        assert hash_page.scroll.canvas.cget("scrollregion")
+    finally:
+        app.destroy()
+
+
+def test_global_wheel_routing_prefers_strategy_canvas():
     pytest.importorskip("tkinter")
     import tkinter as tk
 
-    from device_system.gui import StrategyCard
+    from device_system.gui import DeviceSystemApp, resolve_wheel_target
+    from device_system.gui_controller import DualHashController
 
-    root = tk.Tk()
-    root.withdraw()
+    app = DeviceSystemApp(DualHashController(capacity=8, hash_name="remainder"))
+    app.withdraw()
     try:
-        card = StrategyCard(root, "线性探测法", chain_mode=False)
-        assert hasattr(card, "_activate_mousewheel")
-        assert hasattr(card, "_deactivate_mousewheel")
-        assert StrategyCard._wheel_delta(type("E", (), {"num": 4, "delta": 0})()) == -1
-        assert StrategyCard._wheel_delta(type("E", (), {"num": 5, "delta": 0})()) == 1
-        assert StrategyCard._wheel_delta(type("E", (), {"num": None, "delta": 120})()) == -1
-        assert StrategyCard._wheel_delta(type("E", (), {"num": None, "delta": -120})()) == 1
-        assert StrategyCard._wheel_delta(type("E", (), {"num": None, "delta": 1})()) == -1
-        card._activate_mousewheel()
-        assert card._wheel_bound is True
-        card._deactivate_mousewheel()
-        assert card._wheel_bound is False
-        before = float(card.canvas.yview()[0])
-        card.canvas.configure(scrollregion=(0, 0, 200, 2000))
-        card._on_mousewheel(type("E", (), {"num": 5, "delta": 0})())
-        after = float(card.canvas.yview()[0])
-        assert after >= before
+        page = app._frames["hash"]
+        chain = page.chain_card.canvas
+        page_canvas = page.scroll.canvas
+        assert resolve_wheel_target(chain) is chain
+        assert resolve_wheel_target(page.chain_card.h_scroll) is chain
+        # 页面空白区（scroll canvas 自身）滚整页
+        assert resolve_wheel_target(page_canvas) is page_canvas
+        # 命中检索结果 Treeview 时不接管
+        assert resolve_wheel_target(page.result_tree) is None
     finally:
-        root.destroy()
+        app.destroy()
