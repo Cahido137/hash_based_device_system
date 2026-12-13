@@ -793,6 +793,7 @@ class DeviceManageView(ttk.Frame):
         super().__init__(master, style="Content.TFrame")
         self.app = app
         self._result_version: int | None = None
+        self._pending_selection: str | None = None
         self.scroll = ScrollableFrame(self)
         self.scroll.pack(fill="both", expand=True)
         root = self.scroll.inner
@@ -835,7 +836,7 @@ class DeviceManageView(ttk.Frame):
         table_card = ttk.Frame(root, style="Card.TFrame", padding=12)
         table_card.pack(fill="x", padx=16, pady=(0, 16))
         columns = ("id", "name", "region", "device_type", "status")
-        self.tree = ttk.Treeview(table_card, columns=columns, show="headings", height=16)
+        self.tree = ttk.Treeview(table_card, columns=columns, show="headings", height=16, selectmode="browse")
         headings = {
             "id": "编号",
             "name": "名称",
@@ -866,23 +867,44 @@ class DeviceManageView(ttk.Frame):
                 device.id, device.name, device.region, device.device_type, device.status.value
             )
             self.app.remember_insert_start(before)
+            self._pending_selection = str(device.id)
             self.app.refresh()
         except Exception as error:
             messagebox.showerror("新增失败", str(error), parent=self)
 
+    def _check_target(self, device_id: int) -> None:
+        selected = self.tree.selection()
+        if selected and selected != (str(device_id),):
+            raise ValueError(f"列表选中的是设备 {selected[0]}，表单编号为 {device_id}。请先选中要操作的设备。")
+
     def _update(self) -> None:
         try:
-            self.app.controller.update(self._parse_device())
+            device = self._parse_device()
+            self._check_target(device.id)
+            self.app.controller.update(device)
             self.app.refresh()
         except Exception as error:
             messagebox.showerror("更新失败", str(error), parent=self)
 
     def _delete(self) -> None:
         try:
-            self.app.controller.delete(int(self.vars["id"].get().strip()))
+            device_id = int(self.vars["id"].get().strip())
+            self._check_target(device_id)
+            self.app.controller.delete(device_id)
             self.app.refresh()
         except Exception as error:
             messagebox.showerror("删除失败", str(error), parent=self)
+
+    def show_lookup(self, device_id: int, device: Device | None) -> None:
+        """立即更新表单，列表延迟到管理页显示时再定位。"""
+        self.tree.selection_remove(*self.tree.selection())
+        self.tree.focus("")
+        self._pending_selection = str(device_id) if device is not None else None
+        self.vars["id"].set(str(device_id))
+        self.vars["name"].set(device.name if device else "")
+        self.vars["region"].set(device.region if device else "")
+        self.vars["device_type"].set(device.device_type if device else "")
+        self.vars["status"].set(device.status.value if device else Status.unknown.value)
 
     def _on_select(self, _event=None) -> None:
         selected = self.tree.selection()
@@ -898,11 +920,16 @@ class DeviceManageView(ttk.Frame):
 
     def render(self) -> None:
         version = self.app.controller.data_version
-        if self._result_version == version:
-            return
-        sync_device_rows(self.tree, self.app.controller.list_devices())
-        self._result_version = version
-        self.scroll.update_scrollregion()
+        if self._result_version != version:
+            sync_device_rows(self.tree, self.app.controller.list_devices())
+            self._result_version = version
+            self.scroll.update_scrollregion()
+        iid = self._pending_selection
+        self._pending_selection = None
+        if iid is not None and self.tree.exists(iid):
+            self.tree.selection_set(iid)
+            self.tree.focus(iid)
+            self.tree.see(iid)
 
 
 class SearchView(ttk.Frame):
@@ -932,15 +959,19 @@ class SearchView(ttk.Frame):
             (("名称", self.name_var), ("区域", self.region_var), ("类型", self.type_var))
         ):
             ttk.Label(card, text=label, style="FieldLabel.TLabel").grid(row=0, column=col, sticky="w", padx=4)
-            ttk.Entry(card, textvariable=var, width=18).grid(row=1, column=col, sticky="w", padx=4)
+            card.columnconfigure(col, weight=1, uniform="criteria")
+            ttk.Entry(card, textvariable=var, width=12).grid(row=1, column=col, sticky="ew", padx=4)
         ttk.Button(card, text="检索", style="Primary.TButton", command=self._search).grid(
-            row=1, column=3, padx=8
+            row=1, column=3, padx=8, sticky="ew"
         )
-        ttk.Button(card, text="按编号查找", style="Outline.TButton", command=self._find_id).grid(
-            row=1, column=4, padx=4
+        ttk.Label(card, text="设备编号", style="FieldLabel.TLabel").grid(
+            row=2, column=0, sticky="w", padx=4, pady=(10, 0)
         )
         self.id_var = tk.StringVar()
-        ttk.Entry(card, textvariable=self.id_var, width=10).grid(row=1, column=5, padx=4)
+        ttk.Entry(card, textvariable=self.id_var, width=12).grid(row=3, column=0, sticky="ew", padx=4)
+        ttk.Button(card, text="按编号查找", style="Outline.TButton", command=self._find_id).grid(
+            row=3, column=1, sticky="w", padx=4
+        )
 
         table_card = ttk.Frame(root, style="Card.TFrame", padding=12)
         table_card.pack(fill="x", padx=16, pady=(0, 16))
@@ -981,16 +1012,11 @@ class SearchView(ttk.Frame):
     def _find_id(self) -> None:
         try:
             device_id = int(self.id_var.get().strip())
-            device, _, _ = self.app.controller.find(device_id)
+            device = self.app.lookup_device(device_id)
             self._mode = "find_id"
             self._find_key = device_id
             self._criteria = {}
             self._result_version = self.app.controller.data_version
-            # 命中后同步构建页与设备管理页的操作编号，避免仍删默认 121
-            if device is not None:
-                self.app.sync_operation_device(device)
-            else:
-                self.app.sync_operation_device_id(device_id)
             self._fill([device] if device else [])
             self.hint.configure(text="命中 1 条" if device else "未找到设备")
             self.app.show_page("hash")
@@ -1325,23 +1351,24 @@ class DeviceSystemApp(tk.Tk):
     def remember_insert_start(self, state: ComparisonState) -> None:
         self._frames["hash"].remember_insert_start(state)
 
+    def lookup_device(self, device_id: int) -> Device | None:
+        """构建页和检索页共用同一条查找、同步路径。"""
+        device, _, _ = self.controller.find(device_id)
+        if device is None:
+            self.sync_operation_device_id(device_id)
+        else:
+            self.sync_operation_device(device)
+        return device
+
     def sync_operation_device_id(self, device_id: int) -> None:
-        """将构建页（及设备管理表单）的操作编号同步为指定值。"""
+        """未命中时保留查询编号，清除之前的管理页选中项。"""
         self._frames["hash"].device_id_var.set(str(device_id))
-        manage = self._frames.get("devices")
-        if manage is not None and hasattr(manage, "vars"):
-            manage.vars["id"].set(str(device_id))
+        self._frames["devices"].show_lookup(device_id, None)
 
     def sync_operation_device(self, device: Device) -> None:
-        """同步操作编号，并尽量填充设备管理表单字段。"""
-        self.sync_operation_device_id(device.id)
-        manage = self._frames.get("devices")
-        if manage is None or not hasattr(manage, "vars"):
-            return
-        manage.vars["name"].set(device.name)
-        manage.vars["region"].set(device.region)
-        manage.vars["device_type"].set(device.device_type)
-        manage.vars["status"].set(device.status.value)
+        """同步构建页和管理页的操作对象。"""
+        self._frames["hash"].device_id_var.set(str(device.id))
+        self._frames["devices"].show_lookup(device.id, device)
 
     def _parse_device_id(self) -> int:
         raw = self._frames["hash"].device_id_var.get().strip()
@@ -1365,6 +1392,7 @@ class DeviceSystemApp(tk.Tk):
             )
             self.refresh()
         except Exception as error:
+            self._frames["hash"].sync_controls(self.comparison_state())
             messagebox.showerror("配置失败", str(error), parent=self)
 
     def start_hash_demo(self) -> None:
@@ -1373,7 +1401,7 @@ class DeviceSystemApp(tk.Tk):
     def on_find(self) -> None:
         try:
             device_id = self._parse_device_id()
-            self.controller.find(device_id)
+            self.lookup_device(device_id)
             self.refresh()
             self.start_hash_demo()
         except Exception as error:
@@ -1407,7 +1435,7 @@ class DeviceSystemApp(tk.Tk):
         if not path:
             return
         try:
-            result = self.controller.import_csv(__import__("pathlib").Path(path))
+            result = self.controller.import_csv(Path(path))
             summary = f"成功导入 {result.count} 台设备"
             if result.warnings:
                 detail = summary + "\n\n警告:\n" + "\n".join(result.warnings)
@@ -1429,7 +1457,7 @@ class DeviceSystemApp(tk.Tk):
         if not path:
             return
         try:
-            self.controller.save_csv(__import__("pathlib").Path(path))
+            self.controller.save_csv(Path(path))
             messagebox.showinfo("导出完成", "已保存当前数据集", parent=self)
         except Exception as error:
             messagebox.showerror("导出失败", str(error), parent=self)

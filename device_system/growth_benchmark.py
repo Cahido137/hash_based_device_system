@@ -9,6 +9,11 @@ from .config import HASH_FUNCTIONS, STRATEGIES, make_table
 from .table import reaches_growth_threshold
 
 
+def _validate_growth(capacity: int, threshold: float, repeats: int) -> None:
+    if capacity < 2 or not 0 < threshold <= 1 or repeats < 1:
+        raise ValueError("容量至少为 2，阈值应在 (0,1]，至少测量一轮")
+
+
 def measure_growth(strategy: str, function: str, capacity: int, threshold: float, repeats: int):
     """比较相同数据下触发扩容的一次插入和固定容量插入。
 
@@ -22,8 +27,7 @@ def measure_growth(strategy: str, function: str, capacity: int, threshold: float
     Returns:
         对照组和扩容组的最终容量、单次插入耗时中位数。
     """
-    if capacity < 2 or not 0 < threshold <= 1 or repeats < 1:
-        raise ValueError("容量至少为 2，阈值应在 (0,1]，至少测量一轮")
+    _validate_growth(capacity, threshold, repeats)
     count = next(size for size in range(1, capacity + 1)
                  if reaches_growth_threshold(size, capacity, threshold))
     rows, _, _ = dataset("random", capacity, count, 42)
@@ -55,14 +59,17 @@ def main():
     parser.add_argument("--threshold", type=float, default=0.75)
     parser.add_argument("--repeats", type=int, default=5)
     args = parser.parse_args()
+    try:
+        _validate_growth(args.capacity, args.threshold, args.repeats)
+        for table_type in STRATEGIES.values():
+            table_type.validate_capacity(args.capacity)
+    except ValueError as error:
+        parser.error(str(error))
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(("strategy", "function", "fixed_capacity", "fixed_insert_ns", "grown_capacity", "grow_insert_ns"))
     for strategy in STRATEGIES:
         for function in HASH_FUNCTIONS:
-            try:
-                fixed, grown = measure_growth(strategy, function, args.capacity, args.threshold, args.repeats)
-            except ValueError as error:
-                parser.error(str(error))
+            fixed, grown = measure_growth(strategy, function, args.capacity, args.threshold, args.repeats)
             writer.writerow((strategy, function, *fixed, *grown))
 
 

@@ -149,9 +149,9 @@ def test_gui_smoke_builds_window(controller: DualHashController):
         app.show_page("hash")
         # 设计稿关键控件存在；设备编号默认可为空，查找同步后再填
         assert hasattr(app._frames["hash"], "device_id_var")
-        assert "拉链法" in str(app._frames["hash"].chain_card.footer.cget("text") or "") or True
-        assert app._frames["hash"].chain_card.footer.cget("text").startswith("查找次数")
-        assert app._frames["hash"].probe_card.footer.cget("text").startswith("查找次数")
+        assert app._frames["hash"].chain_card.title_label.cget("text") == "拉链法"
+        assert app._frames["hash"].chain_card.footer.cget("text") == "查找次数：3"
+        assert app._frames["hash"].probe_card.footer.cget("text") == "查找次数：3"
     finally:
         app.destroy()
 
@@ -565,7 +565,7 @@ def test_active_search_refreshes_when_device_renamed(controller, name_filter, ma
 
 
 def test_action_buttons_visible_at_narrow_widths(controller: DualHashController):
-    """980 与 1180 宽度下构建页/设备管理页关键按钮几何右缘不超过窗口。"""
+    """在最小和默认窗口下检查操作按钮、检索输入框是否完整可见。"""
     pytest.importorskip("tkinter")
     from device_system.gui import DeviceSystemApp
 
@@ -577,8 +577,6 @@ def test_action_buttons_visible_at_narrow_widths(controller: DualHashController)
             app.show_page("hash")
             app.update_idletasks()
             hash_page = app._frames["hash"]
-            for child in hash_page.scroll.inner.winfo_children():
-                pass
             # 通过遍历查找按钮文本
             def button_right_edges(widget, labels):
                 found = {}
@@ -602,6 +600,21 @@ def test_action_buttons_visible_at_narrow_widths(controller: DualHashController)
             window_right = app.winfo_rootx() + app.winfo_width()
             for name, right in edges.items():
                 assert right <= window_right + 2, f"{name} clipped at width={width}: {right}>{window_right}"
+
+            app.show_page("search")
+            app.update()
+            search = app._frames["search"]
+            canvas = search.scroll.canvas
+            content_right = canvas.winfo_rootx() + canvas.winfo_width()
+            edges = button_right_edges(search, {"检索", "按编号查找"})
+            assert edges.keys() == {"检索", "按编号查找"}
+            assert max(edges.values()) <= content_right
+            entries = [widget for card in search.scroll.inner.winfo_children()
+                       for widget in card.winfo_children() if widget.winfo_class() == "TEntry"]
+            assert len(entries) == 4
+            for entry in entries:
+                assert entry.winfo_ismapped()
+                assert entry.winfo_rootx() + entry.winfo_width() <= content_right
 
             app.show_page("devices")
             app.update_idletasks()
@@ -728,9 +741,13 @@ def test_gui_probe_strategy_combo_and_inline_demo(controller: DualHashController
         app.apply_hash_config()
         assert controller.probe_strategy == "quadratic"
         assert "二次" in hash_page.probe_card.title_label.cget("text")
-        assert "同初址额外设备数" in str(hash_page.conflict_var) or True
-        # 指标文案控件存在
-        assert hash_page.probe_collision_var.get() != ""
+        assert hash_page.conflict_var.get() == "0"
+        assert hash_page.probe_collision_var.get() == "0"
+
+        controller.insert(109)  # 与 101 同初址
+        app.refresh()
+        assert hash_page.conflict_var.get() == "1"
+        assert hash_page.probe_collision_var.get() == "1"
     finally:
         app.destroy()
 
@@ -1070,5 +1087,126 @@ def test_manual_scroll_cancels_and_suspends_animated_follow():
         card.resume_follow()
         card.show_step(step, pending=None, follow=True)
         assert card.canvas.canvasy(0) > manual
+    finally:
+        app.destroy()
+
+
+@pytest.mark.parametrize("already_present", [False, True])
+def test_gui_import_tracks_source_across_reconfiguration(controller, tmp_path, already_present):
+    path = tmp_path / "shared.csv"
+    original = "id,name,region,device_type,status\n1,A,东,温度,online\n"
+    path.write_text(original, encoding="utf-8-sig")
+    if already_present:
+        controller.insert(1, name="A", region="东", device_type="温度")
+    assert controller.import_csv(path).count == int(not already_present)
+    controller.configure(capacity=16, probe_strategy="quadratic")
+    controller.insert(3)
+    external = original + "2,B,北,温度,offline\n"
+    path.write_text(external, encoding="utf-8")
+    with pytest.raises(ValueError, match="另存"):
+        controller.save_csv(path)
+    assert path.read_text(encoding="utf-8") == external
+    assert [d.id for d in controller.list_devices()] == [1, 3]
+    controller.save_csv(tmp_path / "other.csv")
+    path.unlink()
+    with pytest.raises(ValueError, match="删除"):
+        controller.save_csv(path)
+    assert not path.exists()
+
+
+def test_management_selection_follows_lookup_and_blocks_different_id(monkeypatch):
+    pytest.importorskip("tkinter")
+    from device_system.gui import DeviceSystemApp
+
+    controller = DualHashController(capacity=64)
+    for key in range(101, 141):
+        controller.insert(key, name=f"设备{key}")
+    app = DeviceSystemApp(controller)
+    errors = []
+    monkeypatch.setattr("device_system.gui.messagebox.showerror",
+                        lambda title, message, **kw: errors.append(message))
+    try:
+        manage = app._frames["devices"]
+        search = app._frames["search"]
+        app.show_page("devices")
+        app.update()
+        manage.tree.selection_set("121")
+        manage.tree.see("121")
+        app.update()
+        for key in ("101", "140"):
+            app.show_page("search")
+            search.id_var.set(key)
+            search._find_id()
+            app.show_page("devices")
+            app.update()
+            assert manage.tree.selection() == (key,)
+            assert manage.tree.focus() == key
+            assert manage.tree.bbox(key)
+            assert manage.vars["id"].get() == key
+            assert manage.vars["name"].get() == f"设备{key}"
+        assert not errors
+        manage.vars["id"].set("121")
+        manage._update()
+        manage._delete()
+        assert len(errors) == 2
+        assert all("121" in error and "140" in error for error in errors)
+        assert controller.find(121)[0].name == "设备121"
+        manage.vars["id"].set("140")
+        manage._delete()
+        app.update()
+        assert controller.find(140)[0] is None
+        assert controller.find(101)[0] is not None
+
+        manage.tree.selection_set("121")
+        app.update()
+        app.show_page("search")
+        search.id_var.set("999")
+        search._find_id()
+        app.show_page("devices")
+        app.update()
+        assert not manage.tree.selection()
+        assert not manage.tree.focus()
+        assert manage.vars["id"].get() == "999"
+        assert not manage.vars["name"].get()
+
+        app.show_page("hash")
+        app._frames["hash"].device_id_var.set("101")
+        app.on_find()
+        app.show_page("devices")
+        app.update()
+        assert manage.tree.selection() == ("101",)
+        assert manage.vars["id"].get() == "101"
+    finally:
+        app.destroy()
+
+
+def test_failed_config_restores_all_displayed_options(controller, monkeypatch):
+    pytest.importorskip("tkinter")
+    from device_system.gui import DeviceSystemApp
+
+    controller.insert(1)
+    controller.insert(11)
+    app = DeviceSystemApp(controller)
+    errors = []
+    monkeypatch.setattr("device_system.gui.messagebox.showerror",
+                        lambda title, message, **kw: errors.append(message))
+    try:
+        page = app._frames["hash"]
+        original = page.hash_var.get(), page.capacity_var.get(), page.probe_var.get()
+        for capacity, probe in [("10", 1), ("1", 2), ("abc", 0)]:
+            page.capacity_var.set(capacity)
+            page.hash_combo.current(1)
+            page.probe_combo.current(probe)
+            app.apply_hash_config()
+            assert (page.hash_var.get(), page.capacity_var.get(), page.probe_var.get()) == original
+            assert controller.capacity == 10
+            assert controller.probe_strategy == "linear"
+            assert controller.hash_name == "remainder"
+        assert len(errors) == 3
+        page.capacity_var.set("16")
+        page.probe_combo.current(1)
+        app.apply_hash_config()
+        assert controller.probe_strategy == "quadratic"
+        assert page.capacity_var.get() == "16"
     finally:
         app.destroy()

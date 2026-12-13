@@ -51,3 +51,32 @@ def test_rehash_retains_devices(kind):
         table.insert(make(key))
     assert table.size == 15
     assert all(table.find(key) == make(key) for key in range(15))
+
+
+@pytest.mark.parametrize("kind", [LinearTable, QuadraticTable, DoubleHashTable])
+def test_deleting_last_device_resets_probe_path(kind):
+    table = kind(32, mod, grow_at=0.75)
+    for key in range(32):
+        table.insert(make(key))
+        table.delete(key)
+    trace = Trace()
+    assert table.find(99, trace) is None
+    assert trace.steps == [(3, None, "empty")]
+
+
+@pytest.mark.parametrize("kind", [LinearTable, QuadraticTable, DoubleHashTable])
+def test_cleanup_preserves_live_records_and_capacity(kind):
+    table = kind(32, mod)
+    for key in range(16):
+        table.insert(make(key))
+    for key in range(8):
+        table.delete(key)
+    assert (table.size, table.capacity) == (8, 32)
+    assert all(table.find(key) == make(key) for key in range(8, 16))
+    trace = Trace()
+    assert table.find(0, trace) is None
+    assert trace.steps == [(0, None, "empty")]
+    for key in range(32, 56):
+        table.insert(make(key))
+    assert table.size == 32
+    assert all(table.find(key) == make(key) for key in range(32, 56))

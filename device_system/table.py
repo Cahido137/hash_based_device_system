@@ -36,9 +36,14 @@ class TableFull(ValueError):
 
 
 class HashTable(ABC, Generic[Position]):
-    def __init__(self, capacity: int, hash_fn: HashFunction, grow_at: float | None = None):
+    @staticmethod
+    def validate_capacity(capacity: int) -> None:
+        """无需分配表空间即可检查容量，供构造函数与实验预检共用。"""
         if capacity < 1:
             raise ValueError("容量必须大于 0")
+
+    def __init__(self, capacity: int, hash_fn: HashFunction, grow_at: float | None = None):
+        self.validate_capacity(capacity)
         if grow_at is not None and not 0 < grow_at <= 1:
             raise ValueError("扩容阈值应在 (0, 1] 内")
         self.capacity = capacity

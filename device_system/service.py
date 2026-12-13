@@ -1,15 +1,18 @@
-import csv
-import os
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
-from .model import Device, Status
+from .csv_store import FIELDS, CsvStore, iter_device_rows, read_devices
+from .model import Device
 from .table import HashTable, TableFull, Trace
 
-FIELDS = ("id", "name", "region", "device_type", "status")
 INDEX_FIELDS = ("name", "region", "device_type")
+
+# 保留已有的 CSV 读取入口，调用者无需随存储模块拆分而修改导入路径。
+__all__ = [
+    "DeviceService", "ImportResult", "FIELDS", "INDEX_FIELDS",
+    "iter_device_rows", "read_devices", "prepare_import",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,53 +30,38 @@ def _device_brief(device: Device) -> str:
     )
 
 
-def iter_device_rows(path: Path) -> Iterator[tuple[int, Device]]:
-    """读取带表头的 UTF-8 CSV，产出 (行号, 设备)。
-
-    Args:
-        path: 输入 CSV 路径，允许 UTF-8 BOM。
-
-    Yields:
-        (CSV 物理行号, 校验过的设备记录)。
-
-    Raises:
-        ValueError: 表头、字段或编号不合法；信息带行号。
-    """
-    with path.open(encoding="utf-8-sig", newline="") as source:
-        reader = csv.DictReader(source, strict=True)
-        if sorted(reader.fieldnames or []) != sorted(FIELDS):
-            raise ValueError("CSV 表头应包含 " + ",".join(FIELDS))
-        try:
-            for row in reader:
-                if None in row or any(value is None for value in row.values()):
-                    raise ValueError("字段数量不匹配")
-                yield reader.line_num, Device(
-                    int(row["id"]), row["name"], row["region"],
-                    row["device_type"], Status(row["status"]),
+def prepare_import(
+    rows: Iterable[tuple[int, Device]], lookup: Callable[[int], Device | None]
+) -> tuple[list[Device], list[str]]:
+    """在写入前检查整批数据，两个入口共用相同的重复编号规则。"""
+    warnings: list[str] = []
+    to_add: list[Device] = []
+    seen_in_batch: dict[int, Device] = {}
+    for line_num, device in rows:
+        prior = seen_in_batch.get(device.id)
+        source = "本批 CSV"
+        if prior is None:
+            prior = lookup(device.id)
+            source = "现有表"
+        if prior is not None:
+            if prior == device:
+                warnings.append(
+                    f"跳过重复设备 id={device.id}（与{source}字段相同，第 {line_num} 行）"
                 )
-        except (ValueError, csv.Error) as error:
-            raise ValueError(f"CSV 第 {reader.line_num} 行: {error}") from error
-
-
-def read_devices(path: Path) -> Iterator[Device]:
-    """读取带表头的 UTF-8 CSV，保留带引号的逗号和换行。
-
-    Args:
-        path: 输入 CSV 路径，允许 UTF-8 BOM。
-
-    Yields:
-        校验过的设备记录。
-
-    Raises:
-        ValueError: 表头、字段或编号不合法。
-    """
-    for _, device in iter_device_rows(path):
-        yield device
+                continue
+            raise ValueError(
+                f"设备编号冲突（第 {line_num} 行）: id={device.id} 已存在于{source}但字段不同。"
+                f"已有: {_device_brief(prior)}；冲突行: {_device_brief(device)}"
+            )
+        seen_in_batch[device.id] = device
+        to_add.append(device)
+    return to_add, warnings
 
 
 class DeviceService:
     def __init__(self, table: HashTable):
         self.table = table
+        self._csv = CsvStore()
         self.index = {field: {} for field in INDEX_FIELDS}
         for _, device in table.entries():
             self._index_add(device)
@@ -205,32 +193,13 @@ class DeviceService:
         Raises:
             ValueError: 表头/字段非法，或编号已存在但字段不同；失败时保留原表及索引。
         """
-        warnings: list[str] = []
-        to_add: list[Device] = []
-        seen_in_batch: dict[int, Device] = {}
-        for line_num, device in iter_device_rows(path):
-            prior = seen_in_batch.get(device.id)
-            source = "本批 CSV"
-            if prior is None:
-                prior = self.find(device.id)
-                source = "现有表"
-            if prior is not None:
-                if prior == device:
-                    warnings.append(
-                        f"跳过重复设备 id={device.id}（与{source}字段相同，第 {line_num} 行）"
-                    )
-                    continue
-                raise ValueError(
-                    f"设备编号冲突（第 {line_num} 行）: id={device.id} 已存在于{source}但字段不同。"
-                    f"已有: {_device_brief(prior)}；冲突行: {_device_brief(device)}"
-                )
-            seen_in_batch[device.id] = device
-            to_add.append(device)
-        if not to_add:
-            return ImportResult(count=0, warnings=warnings)
-        target = self._empty_table_for(self.table.size + len(to_add))
-        count = self.rebuild(target, to_add)
-        return ImportResult(count=count, warnings=warnings)
+        with self._csv.reading(path) as rows:
+            to_add, warnings = prepare_import(rows, self.find)
+            if not to_add:
+                return ImportResult(count=0, warnings=warnings)
+            target = self._empty_table_for(self.table.size + len(to_add))
+            count = self.rebuild(target, to_add)
+            return ImportResult(count=count, warnings=warnings)
 
     def load(self, path: Path) -> int:
         """使用文件内容完整替换当前数据集。
@@ -244,33 +213,16 @@ class DeviceService:
             恢复的设备数量。
         """
         candidate = DeviceService(self.table.empty_copy())
-        for device in read_devices(path):
-            try:
-                candidate.add(device)
-            except TableFull:
-                target = candidate._empty_table_for(candidate.table.size + 1)
-                candidate.rebuild(target, (device,))
-        self.table, self.index = candidate.table, candidate.index
+        with self._csv.reading(path) as rows:
+            for _, device in rows:
+                try:
+                    candidate.add(device)
+                except TableFull:
+                    target = candidate._empty_table_for(candidate.table.size + 1)
+                    candidate.rebuild(target, (device,))
+            self.table, self.index = candidate.table, candidate.index
         return self.table.size
 
     def save(self, path: Path) -> None:
-        """写入同目录临时文件，写完后原子替换目标 CSV。
-
-        Args:
-            path: 设备记录的保存路径。
-        """
-        temporary = None
-        try:
-            with NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=path.parent,
-                                    prefix=".device-", delete=False) as target:
-                temporary = Path(target.name)
-                writer = csv.writer(target)
-                writer.writerow(FIELDS)
-                for _, item in self.table.entries():
-                    writer.writerow((item.id, item.name, item.region, item.device_type, item.status.value))
-                target.flush()
-                os.fsync(target.fileno())
-            temporary.replace(path)
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+        """仅在磁盘版本未变时原子替换目标 CSV。"""
+        self._csv.save(path, (item for _, item in self.table.entries()))

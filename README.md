@@ -3,9 +3,9 @@
 Hash-based IoT Device Lookup System
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue?logo=python&logoColor=white)](https://www.python.org/)
-[![pytest](https://img.shields.io/badge/pytest-8.x-yellow?logo=pytest)](https://docs.pytest.org/)
+[![pytest](https://img.shields.io/badge/pytest-8.x%20%7C%209.x-yellow?logo=pytest)](https://docs.pytest.org/)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey)](#快速开始)
-[![GUI](https://img.shields.io/badge/GUI-Tkinter-orange)](#图形界面要点)
+[![GUI](https://img.shields.io/badge/GUI-Tkinter-orange)](#图形界面)
 
 课程设计项目。用散列表存物联网设备信息，支持插入、查找、删除和 CSV 批量导入。冲突处理有拉链法，以及开放寻址里的线性探测、二次探测、双重散列。带终端和 Tk 图形界面，`experiments/` 里有可复现的性能实验。
 
@@ -37,7 +37,8 @@ device_system/
   table.py            散列表抽象、访问 Trace、扩容
   chaining.py         拉链法
   probing.py          开放寻址三策略与删除标记
-  service.py          业务服务、属性索引、CSV、ImportResult
+  service.py          业务服务、属性索引、导入冲突校验
+  csv_store.py        CSV 解析、内容摘要、进程间锁与原子保存
   config.py           策略注册与 make_table
   gui_controller.py   双表控制器 DualHashController、DemoStep
   gui.py              Tk 图形界面
@@ -70,7 +71,7 @@ python -m device_system.gui --capacity 16 --hash remainder
 python -m device_system --gui --capacity 16
 ```
 
-参数：`--capacity`、`--hash {remainder,folding}`、`--grow-at <0,1]`（开启自动扩容）。
+可用 `--capacity` 设置初始容量，用 `--hash remainder` 或 `--hash folding` 选择散列函数。加上 `--grow-at 0.75` 可开启自动扩容，阈值范围为 (0, 1]。
 
 ### 终端
 
@@ -79,7 +80,15 @@ python -m device_system --strategy chain --capacity 128
 python -m device_system --strategy linear --hash folding --grow-at 0.75
 ```
 
-REPL 命令包括 `help`、`add`、`find`、`delete`、`import_csv`、`load`、`save`、`search`、`table`、`config`。
+终端支持 `help`、`add`、`update`、`find`、`delete`、`import`、`load`、`save`、`search`、`table`、`config` 和 `quit`。在提示符下可运行以下命令。
+
+```text
+import experiments/sample-import.csv
+table
+search
+```
+
+`import` 追加设备，`load` 用文件内容替换当前工作区。退出前用 `save` 保存，图形界面可在「设备管理」页导出 CSV。路径含空格时加双引号。
 
 ## 测试
 
@@ -94,7 +103,7 @@ python -m device_system.benchmark
 python -m device_system.growth_benchmark
 ```
 
-输出与说明在 `experiments/`（含 `analysis.md` 和样本 CSV）。
+实验会先校验全部参数组合，再向标准输出写入 CSV。默认包含二次探测，容量须为 2 的幂。若要测试容量 10，可运行 `python -m device_system.benchmark --capacities 10 --strategies chain linear double`。归档数据及分析见 [实验说明](experiments/analysis.md)。
 
 ## 散列表策略
 
@@ -105,7 +114,9 @@ python -m device_system.growth_benchmark
 | `quadratic` | 二次探测 | 三角数偏移；表容量必须是 2 的幂（8、16、32…） |
 | `double` | 双重散列 | 第二散列决定步长，并与容量互素 |
 
-构建页的「冲突处理策略」下拉只改右侧表。容量不是 2 的幂时选二次探测会失败并报错；先把容量改成 16 再切。
+构建页的「冲突处理策略」下拉只改右侧表。切换二次探测前可先将容量改为 16。配置失败时，容量、散列函数与策略控件会恢复到当前生效的值。
+
+开放寻址删除设备后通常保留删除标记，后续查找可继续探测。删除标记达到容量的四分之一（向上取整，至少 2 个）时，系统按原容量重建表，现存设备的槽位可能变化。删除最后一台设备会清空所有标记。
 
 开启自动扩容后容量按实现倍增，二次探测倍增后仍是 2 的幂。界面上的公式标签（如 `h(k) = k mod 16`）跟实际容量更新。
 
@@ -131,9 +142,14 @@ id,name,region,device_type,status
 2. 编号已存在但字段不同：报错（含行号与字段对比），整批不写入
 3. 固定容量且设备数超过表长：导入路径先抬高目标容量
 
-样本：
+### 多个会话使用同一文件
+
+终端和图形界面会记录成功导入、加载或保存的 CSV 内容摘要。再次保存时，程序在进程间锁内校验摘要并替换文件。若文件已被修改或删除，保存会中止，内存中的设备仍然保留。先换一个文件名另存，再核对两份数据。Windows 会在保存目录保留 `.hash-device.lock`，供各会话协调写入。其他编辑器不受此锁约束。
+
+### 示例文件
 
 - `experiments/sample-import.csv`
+- [30 台设备演示数据](experiments/测试设备-30台.csv) 含中文、带逗号的名称和同初址编号
 - `experiments/sample-import-100.csv`
 - `experiments/sample-import-dup-same.csv`
 - `experiments/sample-import-dup-diff.csv`
@@ -150,18 +166,18 @@ id,name,region,device_type,status
 
 现场演示的启动命令、操作顺序和预期结果见 [题目二答辩演示](experiments/defense-demo.md)。
 
-## 测试
+## 测试覆盖范围
 
 | 套件 | 内容 |
 |---|---|
 | `tests/test_model.py` | 设备字段校验 |
 | `tests/test_chaining.py` / `test_probing.py` | 核心表、删除、扩容 |
 | `tests/test_csv.py` / `test_integration.py` | 导入、回滚、持久化 |
-| `tests/test_cli.py` | 终端 |
+| `tests/test_cli.py` | 终端会话、错误恢复及多进程保存冲突 |
 | `tests/test_gui.py` | 双表控制器、GUI 冒烟、滚动、策略与演示 |
 | `tests/test_benchmark.py` | 实验入口 |
 
-本地结果：92 passed。
+完整测试需要可显示 Tk 窗口的桌面环境。以本次运行 `python -m pytest -q` 的实际输出为准。
 
 ## 分工
 

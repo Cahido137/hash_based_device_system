@@ -161,7 +161,7 @@ def test_failed_save_preserves_existing_file(tmp_path, monkeypatch):
     def fail(_):
         raise OSError("simulated disk failure")
 
-    monkeypatch.setattr("device_system.service.os.fsync", fail)
+    monkeypatch.setattr("os.fsync", fail)
     with pytest.raises(OSError):
         service.save(path)
     assert path.read_text(encoding="utf-8") == "old content"
@@ -178,3 +178,19 @@ def test_course_example(strategy):
     assert store.find(32, trace) == device(32)
     expected = [2, 3, 4] if strategy == "linear" else [2, 2]
     assert [address for address, _, _ in trace.steps] == expected
+
+
+def test_failed_csv_read_does_not_accept_external_version(tmp_path):
+    service = DeviceService(make_table("chain", "remainder", 4))
+    service.add(device(1))
+    path = tmp_path / "shared.csv"
+    service.save(path)
+    changed = "id,name,region,device_type,status\n1,B,东,温度,online\n1,C,南,温度,offline\n"
+    path.write_text(changed, encoding="utf-8")
+    for operation in (service.import_csv, service.load):
+        with pytest.raises(ValueError):
+            operation(path)
+        with pytest.raises(ValueError, match="另存"):
+            service.save(path)
+        assert path.read_text(encoding="utf-8") == changed
+    assert not list(tmp_path.glob(".device-*"))

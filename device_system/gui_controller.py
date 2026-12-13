@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 
 from .config import HASH_FUNCTIONS, make_table
+from .csv_store import CsvStore
 from .model import Device, Status
 from .probing import DELETED, Tombstone
-from .service import DeviceService, ImportResult, _device_brief, iter_device_rows
+from .service import DeviceService, ImportResult, prepare_import
 from .table import Trace
 
 
@@ -130,19 +130,8 @@ class DualHashController:
         self._last_found: bool | None = None
         self._demo_chain_steps: list[DemoStep] = []
         self._demo_probe_steps: list[DemoStep] = []
-        # 共享 CSV 路径 -> 内容摘要；用于拒绝覆盖其他会话已改写的文件
-        self._csv_baseline: dict[str, str] = {}
+        self._csv = CsvStore()
         self._rebuild_services(capacity)
-
-    @staticmethod
-    def _file_digest(path: Path) -> str:
-        """计算 CSV 文件内容的 SHA-256 十六进制摘要。"""
-        return hashlib.sha256(path.read_bytes()).hexdigest()
-
-    def _remember_csv_baseline(self, path: Path) -> None:
-        """记录 path 当前磁盘内容为后续保存的基线。"""
-        resolved = path.resolve()
-        self._csv_baseline[str(resolved)] = self._file_digest(resolved)
 
     def _build_pair(
         self,
@@ -424,126 +413,44 @@ class DualHashController:
         Raises:
             ValueError: 编号冲突（字段不同）或数据非法；失败时两套表保持原状。
         """
-        warnings: list[str] = []
-        to_add: list[Device] = []
-        seen_in_batch: dict[int, Device] = {}
-        for line_num, device in iter_device_rows(path):
-            prior = seen_in_batch.get(device.id)
-            source = "本批 CSV"
-            if prior is None:
-                prior = self._devices.get(device.id)
-                source = "现有表"
-            if prior is not None:
-                if prior == device:
-                    warnings.append(
-                        f"跳过重复设备 id={device.id}（与{source}字段相同，第 {line_num} 行）"
-                    )
-                    continue
-                raise ValueError(
-                    f"设备编号冲突（第 {line_num} 行）: id={device.id} 已存在于{source}但字段不同。"
-                    f"已有: {_device_brief(prior)}；冲突行: {_device_brief(device)}"
-                )
-            seen_in_batch[device.id] = device
-            to_add.append(device)
-
-        if not to_add:
-            return ImportResult(count=0, warnings=warnings)
-
-        order = list(self._order)
-        devices_map = dict(self._devices)
-        for device in to_add:
-            devices_map[device.id] = device
-            order.append(device.id)
-        # 固定容量下按候选总数扩容；在局部表迁移成功后再提交
-        if self.grow_at is not None:
-            capacity = self.capacity
-        else:
-            capacity = max(self.capacity, 1)
-            while capacity < len(order):
-                capacity *= 2
-        chain, probe = self._build_pair(
-            capacity,
-            self.hash_name,
-            self.grow_at,
-            order=order,
-            devices=devices_map,
-        )
-        self._order = order
-        self._devices = devices_map
-        self.chain = chain
-        self.probe = probe
-        self._sync_capacity_from_tables()
-        self._data_version += 1
-        self._clear_search()
-        self._clear_demo()
-        return ImportResult(count=len(to_add), warnings=warnings)
+        with self._csv.reading(path) as rows:
+            to_add, warnings = prepare_import(rows, self._devices.get)
+            if to_add:
+                devices = self._devices.copy()
+                devices.update((item.id, item) for item in to_add)
+                self._replace_devices(devices)
+            return ImportResult(count=len(to_add), warnings=warnings)
 
     def save_csv(self, path: Path) -> None:
-        """将当前数据集保存为 CSV。
-
-        若目标文件已存在且相对本控制器上次成功 load/save 的基线已变化，
-        则拒绝静默覆盖，提示重新载入或另存。
-
-        Raises:
-            ValueError: 磁盘文件相对基线已变更。
-        """
-        path = Path(path)
-        if path.exists():
-            resolved = str(path.resolve())
-            current = self._file_digest(path)
-            baseline = self._csv_baseline.get(resolved)
-            if baseline is not None and baseline != current:
-                raise ValueError(
-                    "CSV 文件已被其他会话修改，请重新载入或另存为，避免覆盖更新"
-                )
-        self.chain.save(path)
-        self._remember_csv_baseline(path)
+        """保存时核对上次导入、加载或导出的 CSV 版本。"""
+        self._csv.save(path, (item for _, item in self.chain.table.entries()))
 
     def load_csv(self, path: Path) -> int:
-        """用 CSV 完整替换两套表中的数据集。
+        """整批验证成功后替换工作区，失败时保留原数据和文件版本。"""
+        with self._csv.reading(path) as rows:
+            devices: dict[int, Device] = {}
+            for line_num, device in rows:
+                if device.id in devices:
+                    raise ValueError(f"CSV 第 {line_num} 行含重复设备编号: {device.id}")
+                devices[device.id] = device
+            self._replace_devices(devices)
+            return len(devices)
 
-        先在局部校验唯一编号并构建候选双表，全部成功后再替换公开状态；
-        失败时保留原 `_order` / `_devices` 与双表。
-
-        Args:
-            path: 先前保存的 CSV。
-
-        Returns:
-            恢复的设备数量。
-
-        Raises:
-            ValueError: 表头/字段非法或编号重复。
-        """
-        from .service import read_devices
-
-        path = Path(path)
-        devices = list(read_devices(path))
-        order: list[int] = []
-        devices_map: dict[int, Device] = {}
-        for device in devices:
-            if device.id in devices_map:
-                raise ValueError(f"CSV 含重复设备编号: {device.id}")
-            order.append(device.id)
-            devices_map[device.id] = device
-        # 按当前扩容策略计算候选容量，再在局部表上迁移
-        capacity = self._capacity_for(len(order))
+    def _replace_devices(self, devices: dict[int, Device]) -> None:
+        """按录入顺序构造两张候选表，全部成功后再提交。"""
+        order = list(devices)
         chain, probe = self._build_pair(
-            capacity,
-            self.hash_name,
-            self.grow_at,
-            order=order,
-            devices=devices_map,
+            self._capacity_for(len(order)), self.hash_name, self.grow_at,
+            order=order, devices=devices,
         )
         self._order = order
-        self._devices = devices_map
+        self._devices = devices
         self.chain = chain
         self.probe = probe
         self._sync_capacity_from_tables()
         self._data_version += 1
         self._clear_search()
         self._clear_demo()
-        self._remember_csv_baseline(path)
-        return len(devices)
 
     def search(self, **criteria: str) -> list[Device]:
         """按属性组合检索（结果以拉链表索引为准）。"""

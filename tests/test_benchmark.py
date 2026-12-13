@@ -56,3 +56,32 @@ def test_growth_benchmark_times_first_resize_at_fractional_threshold(monkeypatch
     growth_benchmark.measure_growth("linear", "remainder", 100, 0.14, 1)
 
     assert timed_states == [(13, 100), (14, 100), (13, 100), (14, 200)]
+
+
+@pytest.mark.parametrize("options", [
+    ["--capacities", "10"], ["--capacities", "8", "10"],
+    ["--capacities", "8", "--loads", "0.5", "0.001"],
+    ["--loads", "0.5", "inf"], ["--repeats", "0"],
+])
+def test_invalid_matrix_leaves_stdout_empty(options, capsys):
+    from device_system.benchmark import main
+
+    with pytest.raises(SystemExit) as error:
+        main(options)
+    assert error.value.code == 2
+    assert capsys.readouterr().out == ""
+
+
+def test_benchmark_accepts_non_power_of_two_without_quadratic(capsys):
+    from device_system.benchmark import main
+
+    assert main(["--capacities", "10", "--strategies", "chain", "linear", "double"]) == 0
+    assert len(capsys.readouterr().out.splitlines()) == 1 + 2 * 3 * 3 * 2
+
+
+def test_invalid_growth_matrix_leaves_stdout_empty(monkeypatch, capsys):
+    monkeypatch.setattr("sys.argv", ["growth_benchmark", "--capacity", "10"])
+    with pytest.raises(SystemExit) as error:
+        growth_benchmark.main()
+    assert error.value.code == 2
+    assert capsys.readouterr().out == ""

@@ -75,6 +75,12 @@ def count_visits(table, keys: list[int]) -> float:
     return count / len(keys)
 
 
+def _sample_count(capacity: int, load: float, repeats: int) -> int:
+    if not 0 < load <= 1 or repeats < 1 or capacity * load < 1:
+        raise ValueError("需至少一个样本、一轮计时，且装填因子在 (0, 1] 内")
+    return int(capacity * load)
+
+
 def measure(strategy: str, function: str, distribution: str, capacity: int, load: float,
             seed: int = 42, repeats: int = 3) -> Result:
     """在同一组输入上独立测量耗时、访问路径和存储开销。
@@ -91,9 +97,7 @@ def measure(strategy: str, function: str, distribution: str, capacity: int, load
     Returns:
         各阶段统计及未计入预生成设备对象的表结构字节数。
     """
-    count = int(capacity * load)
-    if not 0 < load <= 1 or count < 1 or repeats < 1:
-        raise ValueError("需至少一个样本、一轮计时，且装填因子在 (0, 1] 内")
+    count = _sample_count(capacity, load, repeats)
     rows, hits, misses = dataset(distribution, capacity, count, seed)
     durations = []
     for _ in range(repeats):
@@ -145,6 +149,15 @@ def main(argv=None) -> int:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--repeats", type=int, default=3)
     options = parser.parse_args(argv)
+    # 对整个实验矩阵预检，防止后面的非法组合留下不完整的 CSV。
+    try:
+        for capacity in options.capacities:
+            for strategy in options.strategies:
+                STRATEGIES[strategy].validate_capacity(capacity)
+            for load in options.loads:
+                _sample_count(capacity, load, options.repeats)
+    except ValueError as error:
+        parser.error(str(error))
     writer = csv.DictWriter(sys.stdout, fieldnames=list(Result.__dataclass_fields__), lineterminator="\n")
     writer.writeheader()
     for capacity in options.capacities:
@@ -152,11 +165,8 @@ def main(argv=None) -> int:
             for distribution in options.distributions:
                 for strategy in options.strategies:
                     for function in options.functions:
-                        try:
-                            result = measure(strategy, function, distribution, capacity, load,
-                                             options.seed, options.repeats)
-                        except ValueError as error:
-                            parser.error(str(error))
+                        result = measure(strategy, function, distribution, capacity, load,
+                                         options.seed, options.repeats)
                         writer.writerow(asdict(result))
     return 0
 

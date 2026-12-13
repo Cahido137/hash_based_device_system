@@ -16,6 +16,7 @@ class LinearTable(HashTable[int | None]):
     def __init__(self, capacity: int, hash_fn: HashFunction, grow_at: float | None = None):
         super().__init__(capacity, hash_fn, grow_at)
         self.slots: list[Device | Tombstone | None] = [None] * capacity
+        self._deleted_count = 0
 
     def _addresses(self, key: int) -> Iterator[int]:
         start = self.hash_fn(key, self.capacity)
@@ -54,10 +55,29 @@ class LinearTable(HashTable[int | None]):
     def _write(self, position: int | None, device: Device) -> None:
         if position is None:
             raise TableFull("散列表已满")
+        if self.slots[position] is DELETED:
+            self._deleted_count -= 1
         self.slots[position] = device
 
     def _erase(self, position: int) -> None:
+        # 基类在 _erase 返回后才递减 size。空表无需保留任何探测路径。
+        if self.size == 1:
+            if self._deleted_count:
+                self.slots = [None] * self.capacity
+                self._deleted_count = 0
+            else:
+                self.slots[position] = None
+            return
+        # 删除标记达到容量的四分之一时同容量重建，小表保留首次删除的演示。
+        if self._deleted_count + 1 >= max(2, (self.capacity + 3) // 4):
+            replacement = self.empty_copy()
+            for address, device in self.entries():
+                if address != position:
+                    replacement.insert(device)
+            self._adopt(replacement)
+            return
         self.slots[position] = DELETED
+        self._deleted_count += 1
 
     def entries(self) -> Iterator[tuple[int, Device]]:
         for address, entry in enumerate(self.slots):
@@ -66,13 +86,14 @@ class LinearTable(HashTable[int | None]):
 
     def _adopt(self, replacement) -> None:
         self.slots = replacement.slots
+        self._deleted_count = replacement._deleted_count
 
 
 class QuadraticTable(LinearTable):
-    def __init__(self, capacity: int, hash_fn: HashFunction, grow_at: float | None = None):
+    @staticmethod
+    def validate_capacity(capacity: int) -> None:
         if capacity < 1 or capacity & (capacity - 1):
             raise ValueError("二次探测使用三角数偏移，容量必须为 2 的幂")
-        super().__init__(capacity, hash_fn, grow_at)
 
     def _addresses(self, key: int) -> Iterator[int]:
         """按三角数偏移探测，覆盖二次幂容量下的所有槽位。
