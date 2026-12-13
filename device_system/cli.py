@@ -95,7 +95,10 @@ class Terminal:
 
     def import_csv(self, path):
         """import 文件 — 从 CSV 批量追加设备"""
-        return f"导入 {self.service.import_csv(Path(path))} 台设备"
+        result = self.service.import_csv(Path(path))
+        lines = list(result.warnings)
+        lines.append(f"导入 {result.count} 台设备")
+        return "\n".join(lines)
 
     def save(self, path):
         """save 文件 — 保存当前数据集"""
