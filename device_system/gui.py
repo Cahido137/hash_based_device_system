@@ -37,16 +37,87 @@ NAV_ITEMS = (
 )
 
 
+
+def wheel_delta(event) -> int:
+    """统一 Linux 按键滚轮与 macOS/Windows 触控板 delta。
+
+    macOS 触控板常见 delta 为 ±1；此时按 units 跟手滚动。
+    Windows 常见为 ±120 的倍数。
+    """
+    num = getattr(event, "num", None)
+    if num == 5:
+        return 1
+    if num == 4:
+        return -1
+    raw = int(getattr(event, "delta", 0) or 0)
+    if raw == 0:
+        return 0
+    if abs(raw) >= 120:
+        return int(-raw / 120)
+    return -raw
+
+
+def resolve_wheel_target(widget):
+    """自命中控件向上查找滚轮目标；Treeview 交还默认行为。"""
+    current = widget
+    while current is not None:
+        try:
+            if current.winfo_class() == "Treeview":
+                return None
+        except tk.TclError:
+            return None
+        target = getattr(current, "_wheel_target", None)
+        if target is not None:
+            return target
+        current = getattr(current, "master", None)
+    return None
+
+
+class ScrollableFrame(ttk.Frame):
+    """整页垂直滚动容器：Canvas + 滚动条 + 内部 Frame。"""
+
+    def __init__(self, master, background: str = COLOR_BG, **kwargs):
+        super().__init__(master, **kwargs)
+        self.canvas = tk.Canvas(self, highlightthickness=0, bg=background, bd=0)
+        self.v_scroll = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.v_scroll.set)
+        self.v_scroll.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.inner = ttk.Frame(self.canvas, style="Content.TFrame")
+        self._window = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        # 滚轮路由标记：指针落在页面空白、滚动条或内部控件上时滚本页
+        self._wheel_target = self.canvas
+        self.canvas._wheel_target = self.canvas
+        self.v_scroll._wheel_target = self.canvas
+        self.inner.bind("<Configure>", self._on_inner_configure)
+        self.canvas.bind("<Configure>", self._on_canvas_configure)
+
+    def _on_inner_configure(self, _event=None) -> None:
+        self.update_scrollregion()
+
+    def _on_canvas_configure(self, event) -> None:
+        self.canvas.itemconfigure(self._window, width=max(event.width, 1))
+        self.update_scrollregion()
+
+    def update_scrollregion(self) -> None:
+        self.canvas.update_idletasks()
+        bbox = self.canvas.bbox("all")
+        self.canvas.configure(scrollregion=bbox if bbox else (0, 0, 0, 0))
+
+
 class HashBuildView(ttk.Frame):
     """散列表构建页：控件栏 + 拉链/线性双栏 + 结果与冲突分析。"""
 
     def __init__(self, master, app: "DeviceSystemApp"):
         super().__init__(master, style="Content.TFrame")
         self.app = app
+        self.scroll = ScrollableFrame(self)
+        self.scroll.pack(fill="both", expand=True)
         self._build()
 
     def _build(self) -> None:
-        toolbar = ttk.Frame(self, style="Card.TFrame", padding=(16, 12))
+        root = self.scroll.inner
+        toolbar = ttk.Frame(root, style="Card.TFrame", padding=(16, 12))
         toolbar.pack(fill="x", padx=16, pady=(16, 8))
 
         ttk.Label(toolbar, text="散列函数", style="FieldLabel.TLabel").grid(row=0, column=0, sticky="w")
@@ -81,22 +152,21 @@ class HashBuildView(ttk.Frame):
 
         toolbar.columnconfigure(3, weight=1)
 
-        self.input_label = ttk.Label(self, text="输入数据：", style="Muted.TLabel")
+        self.input_label = ttk.Label(root, text="输入数据：", style="Muted.TLabel")
         self.input_label.pack(anchor="w", padx=24, pady=(0, 8))
 
-        mid = ttk.Frame(self, style="Content.TFrame")
-        mid.pack(fill="both", expand=True, padx=16, pady=4)
+        mid = ttk.Frame(root, style="Content.TFrame")
+        mid.pack(fill="x", padx=16, pady=4)
         mid.columnconfigure(0, weight=1, uniform="tables")
         mid.columnconfigure(1, weight=1, uniform="tables")
-        mid.rowconfigure(0, weight=1)
 
         self.chain_card = StrategyCard(mid, "拉链法", chain_mode=True)
         self.chain_card.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
         self.linear_card = StrategyCard(mid, "线性探测法", chain_mode=False)
         self.linear_card.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
 
-        bottom = ttk.Frame(self, style="Content.TFrame")
-        bottom.pack(fill="both", expand=False, padx=16, pady=(8, 16))
+        bottom = ttk.Frame(root, style="Content.TFrame")
+        bottom.pack(fill="x", padx=16, pady=(8, 16))
         bottom.columnconfigure(0, weight=3)
         bottom.columnconfigure(1, weight=2)
 
@@ -179,6 +249,7 @@ class HashBuildView(ttk.Frame):
             self.success_var.set("未找到设备")
         else:
             self.success_var.set("等待检索")
+        self.scroll.update_scrollregion()
 
 
 TABLE_HEADER_Y = 18
@@ -231,15 +302,12 @@ class StrategyCard(ttk.Frame):
         self.v_scroll.grid(row=0, column=1, sticky="ns")
         self.h_scroll.grid(row=1, column=0, sticky="ew")
 
-        # macOS 触控板/滚轮常落在画布外的父级；Enter 时 bind_all，Leave 时释放
-        self._wheel_bound = False
-        for widget in (self.canvas, body):
-            widget.bind("<Enter>", self._activate_mousewheel, add="+")
-            widget.bind("<Leave>", self._deactivate_mousewheel, add="+")
-        self.canvas.bind("<MouseWheel>", self._on_mousewheel)
-        self.canvas.bind("<Shift-MouseWheel>", self._on_shift_mousewheel)
-        self.canvas.bind("<Button-4>", self._on_mousewheel)
-        self.canvas.bind("<Button-5>", self._on_mousewheel)
+        # 仅标记滚轮目标，由 DeviceSystemApp 统一路由，避免双栏 bind_all 互相抢绑
+        self._wheel_target = self.canvas
+        self.canvas._wheel_target = self.canvas
+        body._wheel_target = self.canvas
+        self.v_scroll._wheel_target = self.canvas
+        self.h_scroll._wheel_target = self.canvas
 
         self.footer = tk.Label(
             self,
@@ -252,56 +320,6 @@ class StrategyCard(ttk.Frame):
             pady=6,
         )
         self.footer.pack(fill="x", pady=(8, 0))
-
-    def _activate_mousewheel(self, _event=None) -> None:
-        """指针进入散列表区域时接管全局滚轮，支持触控板。"""
-        if self._wheel_bound:
-            return
-        self.canvas.bind_all("<MouseWheel>", self._on_mousewheel)
-        self.canvas.bind_all("<Shift-MouseWheel>", self._on_shift_mousewheel)
-        self.canvas.bind_all("<Button-4>", self._on_mousewheel)
-        self.canvas.bind_all("<Button-5>", self._on_mousewheel)
-        self._wheel_bound = True
-
-    def _deactivate_mousewheel(self, event=None) -> None:
-        """指针离开散列表区域时释放全局滚轮，避免影响其他控件。"""
-        if not self._wheel_bound:
-            return
-        # Leave 可能冒泡到子项；仅当指针真正离开卡片区域时解绑
-        if event is not None:
-            widget = event.widget.winfo_containing(event.x_root, event.y_root)
-            if widget is not None and str(widget).startswith(str(self)):
-                return
-        self.canvas.unbind_all("<MouseWheel>")
-        self.canvas.unbind_all("<Shift-MouseWheel>")
-        self.canvas.unbind_all("<Button-4>")
-        self.canvas.unbind_all("<Button-5>")
-        self._wheel_bound = False
-
-    @staticmethod
-    def _wheel_delta(event) -> int:
-        """统一 Linux 按键滚轮与 macOS/Windows 触控板 delta。"""
-        num = getattr(event, "num", None)
-        if num == 5:
-            return 1
-        if num == 4:
-            return -1
-        raw = int(getattr(event, "delta", 0) or 0)
-        if raw == 0:
-            return 0
-        if abs(raw) >= 120:
-            return int(-raw / 120)
-        return -1 if raw > 0 else 1
-
-    def _on_mousewheel(self, event) -> None:
-        delta = self._wheel_delta(event)
-        if delta:
-            self.canvas.yview_scroll(delta, "units")
-
-    def _on_shift_mousewheel(self, event) -> None:
-        delta = self._wheel_delta(event)
-        if delta:
-            self.canvas.xview_scroll(delta, "units")
 
     def render(self, snapshot) -> None:
         self.canvas.delete("all")
@@ -380,7 +398,10 @@ class DeviceManageView(ttk.Frame):
     def __init__(self, master, app: "DeviceSystemApp"):
         super().__init__(master, style="Content.TFrame")
         self.app = app
-        form = ttk.Frame(self, style="Card.TFrame", padding=16)
+        self.scroll = ScrollableFrame(self)
+        self.scroll.pack(fill="both", expand=True)
+        root = self.scroll.inner
+        form = ttk.Frame(root, style="Card.TFrame", padding=16)
         form.pack(fill="x", padx=16, pady=16)
         self.vars = {
             "id": tk.StringVar(),
@@ -410,10 +431,10 @@ class DeviceManageView(ttk.Frame):
             side="left", padx=3
         )
 
-        table_card = ttk.Frame(self, style="Card.TFrame", padding=12)
-        table_card.pack(fill="both", expand=True, padx=16, pady=(0, 16))
+        table_card = ttk.Frame(root, style="Card.TFrame", padding=12)
+        table_card.pack(fill="x", padx=16, pady=(0, 16))
         columns = ("id", "name", "region", "device_type", "status")
-        self.tree = ttk.Treeview(table_card, columns=columns, show="headings")
+        self.tree = ttk.Treeview(table_card, columns=columns, show="headings", height=16)
         headings = {
             "id": "编号",
             "name": "名称",
@@ -487,6 +508,7 @@ class DeviceManageView(ttk.Frame):
                     STATUS_LABELS.get(device.status, device.status.value),
                 ),
             )
+        self.scroll.update_scrollregion()
 
 
 class SearchView(ttk.Frame):
@@ -495,7 +517,10 @@ class SearchView(ttk.Frame):
     def __init__(self, master, app: "DeviceSystemApp"):
         super().__init__(master, style="Content.TFrame")
         self.app = app
-        card = ttk.Frame(self, style="Card.TFrame", padding=16)
+        self.scroll = ScrollableFrame(self)
+        self.scroll.pack(fill="both", expand=True)
+        root = self.scroll.inner
+        card = ttk.Frame(root, style="Card.TFrame", padding=16)
         card.pack(fill="x", padx=16, pady=16)
         self.name_var = tk.StringVar()
         self.region_var = tk.StringVar()
@@ -514,10 +539,10 @@ class SearchView(ttk.Frame):
         self.id_var = tk.StringVar()
         ttk.Entry(card, textvariable=self.id_var, width=10).grid(row=1, column=5, padx=4)
 
-        table_card = ttk.Frame(self, style="Card.TFrame", padding=12)
-        table_card.pack(fill="both", expand=True, padx=16, pady=(0, 16))
+        table_card = ttk.Frame(root, style="Card.TFrame", padding=12)
+        table_card.pack(fill="x", padx=16, pady=(0, 16))
         columns = ("id", "name", "region", "device_type", "status")
-        self.tree = ttk.Treeview(table_card, columns=columns, show="headings")
+        self.tree = ttk.Treeview(table_card, columns=columns, show="headings", height=16)
         for key, text in zip(
             columns, ("编号", "名称", "区域", "类型", "状态"), strict=True
         ):
@@ -574,6 +599,7 @@ class SearchView(ttk.Frame):
         if not self.tree.get_children():
             self._fill(self.app.controller.list_devices())
             self.hint.configure(text=f"当前共 {len(state.input_ids)} 台设备")
+        self.scroll.update_scrollregion()
 
 
 class PerfView(ttk.Frame):
@@ -582,8 +608,11 @@ class PerfView(ttk.Frame):
     def __init__(self, master, app: "DeviceSystemApp"):
         super().__init__(master, style="Content.TFrame")
         self.app = app
-        card = ttk.Frame(self, style="Card.TFrame", padding=16)
-        card.pack(fill="both", expand=True, padx=16, pady=16)
+        self.scroll = ScrollableFrame(self)
+        self.scroll.pack(fill="both", expand=True)
+        root = self.scroll.inner
+        card = ttk.Frame(root, style="Card.TFrame", padding=16)
+        card.pack(fill="x", padx=16, pady=16)
         ttk.Label(card, text="性能分析", style="CardTitle.TLabel").pack(anchor="w")
         self.summary = ttk.Label(card, text="", style="Muted.TLabel", justify="left")
         self.summary.pack(anchor="w", pady=12)
@@ -596,6 +625,9 @@ class PerfView(ttk.Frame):
         self.canvas.configure(xscrollcommand=self.h_scroll.set)
         self.canvas.grid(row=0, column=0, sticky="nsew")
         self.h_scroll.grid(row=1, column=0, sticky="ew")
+        self.canvas._wheel_target = self.canvas
+        self.h_scroll._wheel_target = self.canvas
+        chart._wheel_target = self.canvas
         ttk.Button(card, text="重新统计", style="Primary.TButton", command=self.app.refresh).pack(
             anchor="e", pady=(12, 0)
         )
@@ -631,6 +663,7 @@ class PerfView(ttk.Frame):
         content_w = max(viewport_w, 30 + n * (bar_w + 4) + 20)
         self.canvas.configure(scrollregion=(0, 0, content_w, height))
         self.canvas.create_text(10, 16, text="拉链法各地址链长", anchor="w", fill=COLOR_TEXT)
+        self.scroll.update_scrollregion()
 
 
 class DeviceSystemApp(tk.Tk):
@@ -648,6 +681,7 @@ class DeviceSystemApp(tk.Tk):
         self._nav_buttons: dict[str, tk.Label] = {}
         self._init_style()
         self._build_chrome()
+        self._bind_global_mousewheel()
         self.refresh()
 
     def _init_style(self) -> None:
@@ -733,6 +767,45 @@ class DeviceSystemApp(tk.Tk):
         self._frames["search"] = SearchView(content, self)
         self._frames["perf"] = PerfView(content, self)
         self.show_page("hash")
+
+    def _bind_global_mousewheel(self) -> None:
+        """全局单一滚轮处理器，按指针位置路由到页面或散列表画布。"""
+        self.bind_all("<MouseWheel>", self._on_global_mousewheel, add="+")
+        self.bind_all("<Shift-MouseWheel>", self._on_global_shift_mousewheel, add="+")
+        self.bind_all("<Button-4>", self._on_global_mousewheel, add="+")
+        self.bind_all("<Button-5>", self._on_global_mousewheel, add="+")
+
+    def _on_global_mousewheel(self, event) -> str | None:
+        target = self._wheel_target_at(event)
+        if target is None:
+            return None
+        delta = wheel_delta(event)
+        if not delta:
+            return None
+        target.yview_scroll(delta, "units")
+        return "break"
+
+    def _on_global_shift_mousewheel(self, event) -> str | None:
+        target = self._wheel_target_at(event)
+        if target is None:
+            return None
+        delta = wheel_delta(event)
+        if not delta:
+            return None
+        # 仅当目标支持横向滚动时生效
+        if hasattr(target, "xview_scroll"):
+            target.xview_scroll(delta, "units")
+            return "break"
+        return None
+
+    def _wheel_target_at(self, event):
+        try:
+            widget = self.winfo_containing(event.x_root, event.y_root)
+        except tk.TclError:
+            return None
+        if widget is None:
+            return None
+        return resolve_wheel_target(widget)
 
     def show_page(self, key: str) -> None:
         self._page = key
