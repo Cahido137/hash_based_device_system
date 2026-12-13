@@ -8,7 +8,7 @@ from pathlib import Path
 from .config import HASH_FUNCTIONS, make_table
 from .model import Device, Status
 from .probing import DELETED, Tombstone
-from .service import DeviceService
+from .service import DeviceService, ImportResult, _device_brief, iter_device_rows
 from .table import Trace
 
 
@@ -235,27 +235,45 @@ class DualHashController:
         self._last_found = device is not None
         return device, chain_trace, linear_trace
 
-    def import_csv(self, path: Path) -> int:
+    def import_csv(self, path: Path) -> ImportResult:
         """从 CSV 批量追加设备到两套表。
+
+        同编号且字段全等：记入 warnings 并跳过；字段不同：详细报错并整批回滚。
 
         Args:
             path: 带表头的 UTF-8 CSV。
 
         Returns:
-            成功导入数量。
+            ImportResult：新写入数量与警告列表。
 
         Raises:
-            ValueError: 编号重复或数据非法；失败时两套表保持原状。
+            ValueError: 编号冲突（字段不同）或数据非法；失败时两套表保持原状。
         """
-        from .service import read_devices
+        warnings: list[str] = []
+        to_add: list[Device] = []
+        seen_in_batch: dict[int, Device] = {}
+        for line_num, device in iter_device_rows(path):
+            prior = seen_in_batch.get(device.id)
+            source = "本批 CSV"
+            if prior is None:
+                prior = self._devices.get(device.id)
+                source = "现有表"
+            if prior is not None:
+                if prior == device:
+                    warnings.append(
+                        f"跳过重复设备 id={device.id}（与{source}字段相同，第 {line_num} 行）"
+                    )
+                    continue
+                raise ValueError(
+                    f"设备编号冲突（第 {line_num} 行）: id={device.id} 已存在于{source}但字段不同。"
+                    f"已有: {_device_brief(prior)}；冲突行: {_device_brief(device)}"
+                )
+            seen_in_batch[device.id] = device
+            to_add.append(device)
 
-        devices = list(read_devices(path))
-        for device in devices:
-            if device.id in self._devices:
-                raise ValueError(f"设备编号重复: {device.id}")
         applied: list[int] = []
         try:
-            for device in devices:
+            for device in to_add:
                 self.chain.add(device)
                 self.linear.add(device)
                 self._devices[device.id] = device
@@ -269,7 +287,7 @@ class DualHashController:
                 self._order.remove(device_id)
             raise
         self._clear_search()
-        return len(devices)
+        return ImportResult(count=len(to_add), warnings=warnings)
 
     def save_csv(self, path: Path) -> None:
         """将当前数据集保存为 CSV。"""
