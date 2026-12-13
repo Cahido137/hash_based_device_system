@@ -1,6 +1,7 @@
 import csv
 import os
 from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -9,6 +10,49 @@ from .table import HashTable, Trace
 
 FIELDS = ("id", "name", "region", "device_type", "status")
 INDEX_FIELDS = ("name", "region", "device_type")
+
+
+@dataclass(frozen=True, slots=True)
+class ImportResult:
+    """CSV 批量追加结果：新写入数量与可忽略的重复警告。"""
+
+    count: int
+    warnings: list[str] = field(default_factory=list)
+
+
+def _device_brief(device: Device) -> str:
+    return (
+        f"id={device.id}, name={device.name}, region={device.region}, "
+        f"device_type={device.device_type}, status={device.status.value}"
+    )
+
+
+def iter_device_rows(path: Path) -> Iterator[tuple[int, Device]]:
+    """读取带表头的 UTF-8 CSV，产出 (行号, 设备)。
+
+    Args:
+        path: 输入 CSV 路径，允许 UTF-8 BOM。
+
+    Yields:
+        (CSV 物理行号, 校验过的设备记录)。
+
+    Raises:
+        ValueError: 表头、字段或编号不合法；信息带行号。
+    """
+    with path.open(encoding="utf-8-sig", newline="") as source:
+        reader = csv.DictReader(source, strict=True)
+        if sorted(reader.fieldnames or []) != sorted(FIELDS):
+            raise ValueError("CSV 表头应包含 " + ",".join(FIELDS))
+        try:
+            for row in reader:
+                if None in row or any(value is None for value in row.values()):
+                    raise ValueError("字段数量不匹配")
+                yield reader.line_num, Device(
+                    int(row["id"]), row["name"], row["region"],
+                    row["device_type"], Status(row["status"]),
+                )
+        except (ValueError, csv.Error) as error:
+            raise ValueError(f"CSV 第 {reader.line_num} 行: {error}") from error
 
 
 def read_devices(path: Path) -> Iterator[Device]:
@@ -23,18 +67,8 @@ def read_devices(path: Path) -> Iterator[Device]:
     Raises:
         ValueError: 表头、字段或编号不合法。
     """
-    with path.open(encoding="utf-8-sig", newline="") as source:
-        reader = csv.DictReader(source, strict=True)
-        if sorted(reader.fieldnames or []) != sorted(FIELDS):
-            raise ValueError("CSV 表头应包含 " + ",".join(FIELDS))
-        try:
-            for row in reader:
-                if None in row or any(value is None for value in row.values()):
-                    raise ValueError("字段数量不匹配")
-                yield Device(int(row["id"]), row["name"], row["region"],
-                             row["device_type"], Status(row["status"]))
-        except (ValueError, csv.Error) as error:
-            raise ValueError(f"CSV 第 {reader.line_num} 行: {error}") from error
+    for _, device in iter_device_rows(path):
+        yield device
 
 
 class DeviceService:
@@ -150,16 +184,41 @@ class DeviceService:
         self.table, self.index = candidate.table, candidate.index
         return count
 
-    def import_csv(self, path: Path) -> int:
-        """批量追加设备，失败时保留原表及索引。
+    def import_csv(self, path: Path) -> ImportResult:
+        """批量追加设备；同号同字段记警告并跳过，同号异字段整批回滚。
 
         Args:
             path: 带表头的 CSV 文件。
 
         Returns:
-            成功导入的设备数量。
+            ImportResult：新写入数量与警告列表。
+
+        Raises:
+            ValueError: 表头/字段非法，或编号已存在但字段不同；失败时保留原表及索引。
         """
-        return self.rebuild(self.table.empty_copy(), read_devices(path))
+        warnings: list[str] = []
+        to_add: list[Device] = []
+        seen_in_batch: dict[int, Device] = {}
+        for line_num, device in iter_device_rows(path):
+            prior = seen_in_batch.get(device.id)
+            source = "本批 CSV"
+            if prior is None:
+                prior = self.find(device.id)
+                source = "现有表"
+            if prior is not None:
+                if prior == device:
+                    warnings.append(
+                        f"跳过重复设备 id={device.id}（与{source}字段相同，第 {line_num} 行）"
+                    )
+                    continue
+                raise ValueError(
+                    f"设备编号冲突（第 {line_num} 行）: id={device.id} 已存在于{source}但字段不同。"
+                    f"已有: {_device_brief(prior)}；冲突行: {_device_brief(device)}"
+                )
+            seen_in_batch[device.id] = device
+            to_add.append(device)
+        count = self.rebuild(self.table.empty_copy(), to_add) if to_add else 0
+        return ImportResult(count=count, warnings=warnings)
 
     def load(self, path: Path) -> int:
         """使用文件内容完整替换当前数据集。
