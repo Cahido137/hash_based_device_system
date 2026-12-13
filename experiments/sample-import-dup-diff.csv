@@ -1,0 +1,3 @@
+id,name,region,device_type,status
+101,被改过的名字,东区,环境监测,offline
+202,新增水浸传感器-L12,南区,安防,online
