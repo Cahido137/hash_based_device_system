@@ -759,8 +759,13 @@ class DeviceSystemApp(tk.Tk):
         if not path:
             return
         try:
-            count = self.controller.import_csv(__import__("pathlib").Path(path))
-            messagebox.showinfo("导入完成", f"成功导入 {count} 台设备", parent=self)
+            result = self.controller.import_csv(__import__("pathlib").Path(path))
+            summary = f"成功导入 {result.count} 台设备"
+            if result.warnings:
+                detail = summary + "\n\n警告:\n" + "\n".join(result.warnings)
+                messagebox.showwarning("导入完成（含警告）", detail, parent=self)
+            else:
+                messagebox.showinfo("导入完成", summary, parent=self)
             self.refresh()
         except Exception as error:
             messagebox.showerror("导入失败", str(error), parent=self)
