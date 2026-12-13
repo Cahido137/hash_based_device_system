@@ -5,7 +5,7 @@ import pytest
 
 from device_system.config import HASH_FUNCTIONS, STRATEGIES, make_table
 from device_system.model import Device
-from device_system.service import DeviceService
+from device_system.service import DeviceService, ImportResult
 from device_system.table import Trace
 
 
@@ -54,13 +54,63 @@ def test_failed_import_or_load_keeps_original(tmp_path, strategy):
     store.add(device(2))
     path = tmp_path / "bad.csv"
     path.write_text("id,name,region,device_type,status\n1,a,r,t,online\n1,b,r,t,offline\n")
-    for operation in (store.import_csv, store.load):
-        original = store.table
-        with pytest.raises(ValueError, match="重复"):
-            operation(path)
-        assert store.table is original
-        assert store.search(region="南") == [device(2)]
-        assert store.find(1) is None
+    original = store.table
+    with pytest.raises(ValueError, match="冲突"):
+        store.import_csv(path)
+    assert store.table is original
+    assert store.search(region="南") == [device(2)]
+    assert store.find(1) is None
+    with pytest.raises(ValueError, match="重复"):
+        store.load(path)
+    assert store.table is original
+    assert store.search(region="南") == [device(2)]
+    assert store.find(1) is None
+
+
+def test_import_identical_duplicate_warns_and_succeeds(tmp_path):
+    store = DeviceService(make_table("chain", "remainder", 8))
+    store.add(device(2))
+    path = tmp_path / "same.csv"
+    path.write_text(
+        "id,name,region,device_type,status\n"
+        "2,设备2,南,电表,offline\n"
+        "7,设备7,南,电表,offline\n"
+        "7,设备7,南,电表,offline\n",
+        encoding="utf-8",
+    )
+    result = store.import_csv(path)
+    assert isinstance(result, ImportResult)
+    assert result.count == 1
+    assert store.find(2) == device(2)
+    assert store.find(7) == device(7)
+    assert len(result.warnings) == 2
+    assert all("字段相同" in item for item in result.warnings)
+    assert "id=2" in result.warnings[0]
+    assert "现有表" in result.warnings[0]
+    assert "id=7" in result.warnings[1]
+    assert "本批 CSV" in result.warnings[1]
+
+
+def test_import_conflict_with_existing_rolls_back(tmp_path):
+    store = DeviceService(make_table("linear", "remainder", 8))
+    store.add(device(2))
+    path = tmp_path / "conflict.csv"
+    path.write_text(
+        "id,name,region,device_type,status\n"
+        "9,新设备,东,温湿度,online\n"
+        "2,别的名字,北,门锁,error\n",
+        encoding="utf-8",
+    )
+    original = store.table
+    with pytest.raises(ValueError, match=r"设备编号冲突.*id=2.*已有:.*冲突行:") as caught:
+        store.import_csv(path)
+    message = str(caught.value)
+    assert "第 3 行" in message
+    assert "现有表" in message
+    assert "别的名字" in message
+    assert store.table is original
+    assert store.find(2) == device(2)
+    assert store.find(9) is None
 
 
 def test_full_import_reconfiguration_and_indices(tmp_path):
@@ -73,7 +123,9 @@ def test_full_import_reconfiguration_and_indices(tmp_path):
     path = tmp_path / "记录.csv"
     service.save(path)
     other = DeviceService(make_table("double", "folding", 2, 0.75))
-    assert other.import_csv(path) == 3
+    result = other.import_csv(path)
+    assert result.count == 3
+    assert result.warnings == []
     other.update(replace(device(3), region="西"))
     assert other.search(region="西") == [other.find(3)]
     other.delete(3)

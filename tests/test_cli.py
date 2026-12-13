@@ -48,3 +48,20 @@ def test_fold_calculation_and_resize_trace():
     assert "容量 2 → 4" in output
     assert "迁移 123456: [1] → [3]" in output
     assert "扩容后路径" in output
+
+def test_import_prints_warnings_for_identical_duplicates(tmp_path):
+    terminal = Terminal(DeviceService(make_table("chain", "remainder", 8)))
+    terminal.execute('add 2 设备2 南 电表 offline')
+    path = tmp_path / "batch.csv"
+    path.write_text(
+        "id,name,region,device_type,status\n"
+        "2,设备2,南,电表,offline\n"
+        "3,设备3,南,电表,offline\n",
+        encoding="utf-8",
+    )
+    output = terminal.execute(f'import "{path}"')
+    assert "跳过重复设备 id=2" in output
+    assert "字段相同" in output
+    assert "导入 1 台设备" in output
+    assert "设备3" in terminal.execute("search")
+
