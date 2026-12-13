@@ -193,6 +193,8 @@ class DeviceService:
         Returns:
             ImportResult：新写入数量与警告列表。
 
+        固定容量不足以容纳新增设备时，重建目标表容量按 2 倍扩展。
+
         Raises:
             ValueError: 表头/字段非法，或编号已存在但字段不同；失败时保留原表及索引。
         """
@@ -217,7 +219,15 @@ class DeviceService:
                 )
             seen_in_batch[device.id] = device
             to_add.append(device)
-        count = self.rebuild(self.table.empty_copy(), to_add) if to_add else 0
+        if not to_add:
+            return ImportResult(count=0, warnings=warnings)
+        capacity = self.table.capacity
+        needed = self.table.size + len(to_add)
+        if self.table.grow_at is None:
+            while capacity < needed:
+                capacity *= 2
+        target = self.table.empty_copy(None if capacity == self.table.capacity else capacity)
+        count = self.rebuild(target, to_add)
         return ImportResult(count=count, warnings=warnings)
 
     def load(self, path: Path) -> int:
