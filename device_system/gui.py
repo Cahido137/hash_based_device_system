@@ -1,7 +1,7 @@
 """基于散列表的海量物联网设备信息检索系统 · 图形界面。
 
 布局对齐课程设计稿：顶栏南邮标识与标题、左侧导航、散列表构建页双栏
-对比拉链法与线性探测法，并提供设备管理、设备检索与性能分析页。
+对比拉链法与开放寻址（线性/二次/双重），并提供设备管理、设备检索与性能分析页。
 """
 
 from __future__ import annotations
@@ -10,7 +10,13 @@ import argparse
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from .config import HASH_FUNCTIONS
-from .gui_controller import STATUS_LABELS, ComparisonState, DualHashController
+from .gui_controller import (
+    STATUS_LABELS,
+    ComparisonState,
+    DualHashController,
+    PROBE_LABELS,
+    PROBE_STRATEGIES,
+)
 from .model import Device, Status
 
 
@@ -106,7 +112,7 @@ class ScrollableFrame(ttk.Frame):
 
 
 class HashBuildView(ttk.Frame):
-    """散列表构建页：控件栏 + 拉链/线性双栏 + 结果与冲突分析。"""
+    """散列表构建页：控件栏 + 拉链/开放寻址双栏 + 逐步演示与冲突分析。"""
 
     def __init__(self, master, app: "DeviceSystemApp"):
         super().__init__(master, style="Content.TFrame")
@@ -136,14 +142,30 @@ class HashBuildView(ttk.Frame):
         self.capacity_var = tk.StringVar(value="10")
         ttk.Entry(toolbar, textvariable=self.capacity_var, width=8).grid(row=1, column=1, sticky="w", padx=(0, 12))
 
-        ttk.Label(toolbar, text="设备编号", style="FieldLabel.TLabel").grid(row=0, column=2, sticky="w")
+        ttk.Label(toolbar, text="冲突处理策略", style="FieldLabel.TLabel").grid(row=0, column=2, sticky="w")
+        self.probe_var = tk.StringVar()
+        self.probe_combo = ttk.Combobox(
+            toolbar,
+            textvariable=self.probe_var,
+            values=[
+                "linear · 线性探测",
+                "quadratic · 二次探测",
+                "double · 双重散列",
+            ],
+            state="readonly",
+            width=20,
+        )
+        self.probe_combo.grid(row=1, column=2, sticky="w", padx=(0, 12))
+        self.probe_combo.bind("<<ComboboxSelected>>", lambda _e: self.app.apply_hash_config())
+
+        ttk.Label(toolbar, text="设备编号", style="FieldLabel.TLabel").grid(row=0, column=3, sticky="w")
         # 默认留空，避免检索命中后仍显示无关编号导致误删
         self.device_id_var = tk.StringVar(value="")
-        ttk.Entry(toolbar, textvariable=self.device_id_var, width=10).grid(row=1, column=2, sticky="w", padx=(0, 12))
+        ttk.Entry(toolbar, textvariable=self.device_id_var, width=10).grid(row=1, column=3, sticky="w", padx=(0, 12))
 
         # 操作按钮单独一行，窄窗口（980/1180）下避免与输入框抢宽度被裁切
         btn_row = ttk.Frame(toolbar, style="Card.TFrame")
-        btn_row.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        btn_row.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(10, 0))
         buttons = (
             ("查找", "Primary.TButton", self.app.on_find),
             ("插入", "Outline.TButton", self.app.on_insert),
@@ -161,6 +183,7 @@ class HashBuildView(ttk.Frame):
         toolbar.columnconfigure(0, weight=1)
         toolbar.columnconfigure(1, weight=1)
         toolbar.columnconfigure(2, weight=1)
+        toolbar.columnconfigure(3, weight=1)
 
         self.input_label = ttk.Label(root, text="输入数据：", style="Muted.TLabel")
         self.input_label.pack(anchor="w", padx=24, pady=(0, 8))
@@ -172,8 +195,8 @@ class HashBuildView(ttk.Frame):
 
         self.chain_card = StrategyCard(mid, "拉链法", chain_mode=True)
         self.chain_card.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-        self.linear_card = StrategyCard(mid, "线性探测法", chain_mode=False)
-        self.linear_card.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+        self.probe_card = StrategyCard(mid, "线性探测法", chain_mode=False)
+        self.probe_card.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
 
         bottom = ttk.Frame(root, style="Content.TFrame")
         bottom.pack(fill="x", padx=16, pady=(8, 16))
@@ -201,9 +224,13 @@ class HashBuildView(ttk.Frame):
         metrics.pack(fill="x")
         self.load_factor_var = tk.StringVar(value="—")
         self.conflict_var = tk.StringVar(value="—")
+        self.probe_collision_var = tk.StringVar(value="—")
         self.success_var = tk.StringVar(value="等待检索")
-        self._metric(metrics, "装填因子", self.load_factor_var, COLOR_NAV_ACTIVE).pack(side="left", padx=(0, 16))
-        self._metric(metrics, "插入冲突设备数", self.conflict_var, COLOR_ORANGE).pack(side="left", padx=(0, 16))
+        self._metric(metrics, "装填因子", self.load_factor_var, COLOR_NAV_ACTIVE).pack(side="left", padx=(0, 12))
+        self._metric(metrics, "同初址额外设备数", self.conflict_var, COLOR_ORANGE).pack(side="left", padx=(0, 12))
+        self._metric(metrics, "开放寻址首探冲突", self.probe_collision_var, COLOR_ORANGE).pack(
+            side="left", padx=(0, 12)
+        )
         success = tk.Label(
             metrics,
             textvariable=self.success_var,
@@ -216,9 +243,36 @@ class HashBuildView(ttk.Frame):
         success.pack(side="right")
         ttk.Label(
             analysis,
-            text="ℹ 相同散列地址，不同冲突处理策略",
+            text="ℹ 同初址额外 ≠ 开放寻址首探占用；两侧策略口径见上",
             style="Muted.TLabel",
         ).pack(anchor="w", pady=(12, 0))
+
+        # 逐步演示（只读 Trace 回放）
+        demo = ttk.Frame(root, style="Card.TFrame", padding=12)
+        demo.pack(fill="x", padx=16, pady=(0, 16))
+        demo_head = ttk.Frame(demo, style="Card.TFrame")
+        demo_head.pack(fill="x")
+        ttk.Label(demo_head, text="逐步演示（最近查找/插入）", style="CardTitle.TLabel").pack(
+            side="left"
+        )
+        ttk.Button(
+            demo_head, text="刷新步骤", style="Outline.TButton", command=self.refresh_demo_steps
+        ).pack(side="right")
+        demo_body = ttk.Frame(demo, style="Card.TFrame")
+        demo_body.pack(fill="both", expand=True, pady=(8, 0))
+        demo_body.columnconfigure(0, weight=1)
+        demo_body.columnconfigure(1, weight=1)
+        ttk.Label(demo_body, text="拉链法", style="FieldLabel.TLabel").grid(row=0, column=0, sticky="w")
+        self.demo_probe_title = ttk.Label(demo_body, text="开放寻址", style="FieldLabel.TLabel")
+        self.demo_probe_title.grid(row=0, column=1, sticky="w", padx=(8, 0))
+        self.demo_chain_list = tk.Listbox(
+            demo_body, height=6, font=("PingFang SC", 10), activestyle="none"
+        )
+        self.demo_chain_list.grid(row=1, column=0, sticky="nsew", padx=(0, 8))
+        self.demo_probe_list = tk.Listbox(
+            demo_body, height=6, font=("PingFang SC", 10), activestyle="none"
+        )
+        self.demo_probe_list.grid(row=1, column=1, sticky="nsew", padx=(8, 0))
 
     def _metric(self, parent, title: str, variable: tk.StringVar, color: str) -> ttk.Frame:
         box = ttk.Frame(parent, style="Card.TFrame")
@@ -232,13 +286,48 @@ class HashBuildView(ttk.Frame):
         label = "remainder · 除留余数" if self.app.controller.hash_name == "remainder" else "folding · 折叠法"
         self.hash_var.set(label)
         self.capacity_var.set(str(state.capacity))
+        probe = state.probe_strategy
+        probe_labels = {
+            "linear": "linear · 线性探测",
+            "quadratic": "quadratic · 二次探测",
+            "double": "double · 双重散列",
+        }
+        self.probe_var.set(probe_labels.get(probe, probe_labels["linear"]))
         ids = "、".join(str(i) for i in state.input_ids) if state.input_ids else "（空）"
         self.input_label.configure(text=f"输入数据：{ids}")
 
+    def refresh_demo_steps(self) -> None:
+        """从控制器只读回放最近查找/插入步骤。"""
+        chain_steps, probe_steps = self.app.controller.last_demo_steps()
+        self.demo_chain_list.delete(0, "end")
+        self.demo_probe_list.delete(0, "end")
+        probe_name = PROBE_LABELS.get(self.app.controller.probe_strategy, "开放寻址")
+        self.demo_probe_title.configure(text=probe_name)
+
+        def format_step(step) -> str:
+            if step.state == "resize":
+                return f"[{step.op}] 扩容 {step.note}"
+            if step.state == "migrate":
+                return f"[{step.op}] 迁移 id={step.device_id} {step.note}"
+            return (
+                f"[{step.op}] id={step.device_id} 容量={step.capacity} "
+                f"地址={step.address} 状态={step.state} → {step.action}"
+            )
+
+        for step in chain_steps:
+            self.demo_chain_list.insert("end", format_step(step))
+        for step in probe_steps:
+            self.demo_probe_list.insert("end", format_step(step))
+        if not chain_steps and not probe_steps:
+            self.demo_chain_list.insert("end", "（暂无步骤，请先查找或插入）")
+            self.demo_probe_list.insert("end", "（暂无步骤，请先查找或插入）")
+
     def render(self, state: ComparisonState) -> None:
         self.sync_controls(state)
+        self.chain_card.set_title("拉链法")
+        self.probe_card.set_title(state.probe.name)
         self.chain_card.render(state.chain)
-        self.linear_card.render(state.linear)
+        self.probe_card.render(state.probe)
         for item in self.result_tree.get_children():
             self.result_tree.delete(item)
         if state.last_result is not None:
@@ -252,13 +341,15 @@ class HashBuildView(ttk.Frame):
             )
             self.result_tree.tag_configure("online", foreground=COLOR_GREEN)
         self.load_factor_var.set(f"{state.chain.load_factor:.2f}")
-        self.conflict_var.set(str(state.conflict_devices))
+        self.conflict_var.set(str(state.home_extra_conflicts))
+        self.probe_collision_var.set(str(state.probe_insert_collisions))
         if state.last_success is True:
             self.success_var.set("✓ 检索成功")
         elif state.last_success is False:
             self.success_var.set("未找到设备")
         else:
             self.success_var.set("等待检索")
+        self.refresh_demo_steps()
         self.scroll.update_scrollregion()
 
 
@@ -292,7 +383,8 @@ class StrategyCard(ttk.Frame):
     def __init__(self, master, title: str, chain_mode: bool):
         super().__init__(master, style="Card.TFrame", padding=12)
         self.chain_mode = chain_mode
-        ttk.Label(self, text=title, style="CardTitle.TLabel").pack(anchor="w", pady=(0, 8))
+        self.title_label = ttk.Label(self, text=title, style="CardTitle.TLabel")
+        self.title_label.pack(anchor="w", pady=(0, 8))
 
         body = ttk.Frame(self, style="Card.TFrame")
         body.pack(fill="both", expand=True)
@@ -330,6 +422,10 @@ class StrategyCard(ttk.Frame):
             pady=6,
         )
         self.footer.pack(fill="x", pady=(8, 0))
+
+    def set_title(self, title: str) -> None:
+        """更新卡片标题（右侧策略切换时使用）。"""
+        self.title_label.configure(text=title)
 
     def render(self, snapshot) -> None:
         self.canvas.delete("all")
@@ -698,14 +794,16 @@ class PerfView(ttk.Frame):
             f"散列函数：{state.hash_label}\n"
             f"表容量：{state.capacity}\n"
             f"设备数：{len(state.input_ids)}\n"
+            f"右侧策略：{state.probe.name}（{state.probe_strategy}）\n"
             f"拉链法装填因子：{state.chain.load_factor:.3f}\n"
-            f"线性探测装填因子：{state.linear.load_factor:.3f}\n"
-            f"插入冲突设备数：{state.conflict_devices}\n"
+            f"{state.probe.name}装填因子：{state.probe.load_factor:.3f}\n"
+            f"同初址额外设备数：{state.home_extra_conflicts}\n"
+            f"开放寻址首探冲突：{state.probe_insert_collisions}\n"
         )
         if state.chain.search_count is not None:
             text += (
                 f"最近查找次数（拉链法）：{state.chain.search_count}\n"
-                f"最近查找次数（线性探测）：{state.linear.search_count}\n"
+                f"最近查找次数（{state.probe.name}）：{state.probe.search_count}\n"
             )
         self.summary.configure(text=text)
         self.canvas.delete("all")
@@ -917,7 +1015,15 @@ class DeviceSystemApp(tk.Tk):
             capacity = int(self._frames["hash"].capacity_var.get().strip())
             selected = self._frames["hash"].hash_var.get()
             hash_name = "folding" if selected.startswith("folding") else "remainder"
-            self.controller.configure(capacity=capacity, hash_name=hash_name)
+            probe_selected = self._frames["hash"].probe_var.get()
+            probe_strategy = "linear"
+            for name in PROBE_STRATEGIES:
+                if probe_selected.startswith(name):
+                    probe_strategy = name
+                    break
+            self.controller.configure(
+                capacity=capacity, hash_name=hash_name, probe_strategy=probe_strategy
+            )
             self.refresh()
         except Exception as error:
             messagebox.showerror("配置失败", str(error), parent=self)
