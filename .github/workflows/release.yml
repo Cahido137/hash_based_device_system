@@ -27,9 +27,6 @@ jobs:
           - os: macos-latest
             artifact_os: macos
             artifact_arch: arm64
-          - os: macos-13
-            artifact_os: macos
-            artifact_arch: x86_64
     runs-on: ${{ matrix.os }}
     defaults:
       run:
