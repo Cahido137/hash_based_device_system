@@ -1,4 +1,5 @@
 import argparse
+import inspect
 import shlex
 import sys
 from pathlib import Path
@@ -32,21 +33,38 @@ class Terminal:
     def find(self, key):
         """find 编号 — 查找设备并显示访问路径"""
         trace = Trace()
-        device = self.service.find(int(key), trace)
+        key = int(key)
+        device = self.service.find(key, trace)
         result = format_device(device) if device else "未找到设备"
-        return result + "\n" + self._path(trace)
+        return result + "\n" + self._path(trace, key, self.service.table.capacity)
 
     def _change(self, operation, value):
         trace = Trace()
+        capacity = self.service.table.capacity
+        key = value.id if isinstance(value, Device) else value
         operation(value, trace)
-        return "操作成功\n" + self._path(trace)
+        return "操作成功\n" + self._path(trace, key, capacity)
 
-    def _path(self, trace: Trace) -> str:
-        steps = {"deleted": "删除标记", "empty": "空"}
-        path = " → ".join(f"[{address}] {key if state == 'occupied' else steps[state]}"
-                          for address, key, state in trace.steps)
-        moves = ", ".join(f"{key}: {old}→{new}" for key, old, new in trace.migrations)
-        return f"初始地址 {trace.steps[0][0]} | 路径 {path}" + (f"\n扩容迁移 {moves}" if moves else "")
+    def _path(self, trace: Trace, key: int, capacity: int) -> str:
+        states = {"deleted": "删除标记", "empty": "空"}
+        steps = [f"[{addr}] {item if state == 'occupied' else states[state]}"
+                 for addr, item, state in trace.steps]
+        expression = str(key)
+        if self.service.table.hash_fn is HASH_FUNCTIONS["folding"]:
+            digits = str(key)
+            groups = [digits[max(0, end - 3):end] for end in range(len(digits), 0, -3)]
+            expression = "(" + " + ".join(reversed(groups)) + ")"
+        address = trace.steps[0][0]
+        lines = [f"初始地址 {expression} % {capacity} = {address}"]
+        if trace.resize_step is None:
+            lines.append("路径 " + " → ".join(steps))
+        else:
+            lines.append("扩容前路径 " + " → ".join(steps[:trace.resize_step]))
+            lines.append(f"容量 {capacity} → {self.service.table.capacity}")
+            for item, old, new in trace.migrations:
+                lines.append(f"迁移 {item}: [{old}] → [{new}]")
+            lines.append("扩容后路径 " + " → ".join(steps[trace.resize_step:]))
+        return "\n".join(lines)
 
     def search(self, *filters):
         """search [name=名称] [region=区域] [device_type=类型] — 组合检索，无条件时列出设备"""
@@ -112,8 +130,6 @@ class Terminal:
         Raises:
             ValueError: 命令、参数个数或设备数据无效。
         """
-        import inspect
-
         parts = shlex.split(line)
         if not parts:
             return ""

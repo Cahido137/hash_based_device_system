@@ -38,3 +38,13 @@ def test_script_entry_point():
     assert result.returncode == 0
     assert "容量 16" in result.stdout
     assert "config" in result.stdout
+
+
+def test_fold_calculation_and_resize_trace():
+    terminal = Terminal(DeviceService(make_table("linear", "folding", 2, 1.0)))
+    terminal.execute("add 123456 温度计 北 温度 online")
+    output = terminal.execute("add 223456 电表 北 电力 online")
+    assert "初始地址 (223 + 456) % 2 = 1" in output
+    assert "容量 2 → 4" in output
+    assert "迁移 123456: [1] → [3]" in output
+    assert "扩容后路径" in output

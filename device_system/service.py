@@ -56,20 +56,56 @@ class DeviceService:
                 del groups[value]
 
     def add(self, device: Device, trace: Trace | None = None) -> None:
+        """录入设备并同步可检索属性。
+
+        Args:
+            device: 具有唯一编号的设备。
+            trace: 可选的散列表访问记录。
+
+        Raises:
+            ValueError: 编号重复或表已满。
+        """
         self.table.insert(device, trace)
         self._index_add(device)
 
     def update(self, device: Device, trace: Trace | None = None) -> None:
+        """替换原设备并重新建立对应的属性索引。
+
+        Args:
+            device: 同编号的新设备记录。
+            trace: 可选的散列表访问记录。
+
+        Raises:
+            KeyError: 设备编号不存在。
+        """
         previous = self.table.update(device, trace)
         self._index_remove(previous)
         self._index_add(device)
 
     def delete(self, key: int, trace: Trace | None = None) -> Device:
+        """移除设备及对应的索引项。
+
+        Args:
+            key: 待移除的设备编号。
+            trace: 可选的散列表访问记录。
+
+        Returns:
+            已移除的设备。
+        """
         device = self.table.delete(key, trace)
         self._index_remove(device)
         return device
 
     def find(self, key: int, trace: Trace | None = None) -> Device | None:
+        """按编号检索设备。
+
+        Args:
+            key: 设备编号。
+            trace: 可选的散列表访问记录。
+
+        Returns:
+            命中的设备，或在未命中时返回 None。
+        """
         return self.table.find(key, trace)
 
     def search(self, **criteria: str) -> list[Device]:

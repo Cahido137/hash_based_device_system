@@ -13,6 +13,7 @@ Position = TypeVar("Position")
 class Trace:
     steps: list[tuple[int, int | None, str]] = field(default_factory=list)
     migrations: list[tuple[int, int, int]] = field(default_factory=list)
+    resize_step: int | None = None
 
     def visit(self, address: int, device_id: int | None, state: str) -> None:
         """记录一次实际桶或槽位访问。
@@ -92,6 +93,8 @@ class HashTable(ABC, Generic[Position]):
             capacity = self.capacity * 2
             while (self.size + 1) / capacity >= self.grow_at:
                 capacity *= 2
+            if trace is not None:
+                trace.resize_step = len(trace.steps)
             self._resize(capacity, trace)
             position, _ = self._locate(device.id, trace)
         self._write(position, device)
