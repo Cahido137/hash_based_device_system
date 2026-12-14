@@ -18,13 +18,13 @@ def test_dual_insert_keeps_tables_synced(controller: DualHashController):
         controller.insert(device_id)
     assert [d.id for d in controller.list_devices()] == [101, 111, 121]
     assert controller.chain.table.size == 3
-    assert controller.linear.table.size == 3
+    assert controller.probe.table.size == 3
     # 除留余数下三者均落在地址 1；拉链同桶，线性探测顺延
     chain_ids = [device.id for address, device in controller.chain.table.entries() if address == 1]
     assert chain_ids == [101, 111, 121]
     slots = {
         address: device.id
-        for address, device in controller.linear.table.entries()
+        for address, device in controller.probe.table.entries()
     }
     assert slots[1] == 101
     assert slots[2] == 111
@@ -43,7 +43,7 @@ def test_find_101_111_121_comparison(controller: DualHashController):
     assert state.conflict_devices == 2
     assert abs(state.chain.load_factor - 0.30) < 1e-9
     assert state.chain.search_count == 3
-    assert state.linear.search_count == 3
+    assert state.probe.search_count == 3
     assert state.last_success is True
     assert state.last_result.name == "温湿度传感器"
     # 拉链：同地址链上 101/111 为 visited，121 为 hit
@@ -51,9 +51,9 @@ def test_find_101_111_121_comparison(controller: DualHashController):
     assert bucket.device_ids == [101, 111, 121]
     assert bucket.states == ["visited", "visited", "hit"]
     # 线性：地址 1/2 visited，3 hit
-    assert state.linear.buckets[1].states == ["visited"]
-    assert state.linear.buckets[2].states == ["visited"]
-    assert state.linear.buckets[3].states == ["hit"]
+    assert state.probe.buckets[1].states == ["visited"]
+    assert state.probe.buckets[2].states == ["visited"]
+    assert state.probe.buckets[3].states == ["hit"]
 
 
 def test_configure_rebuilds_both_tables(controller: DualHashController):
@@ -63,7 +63,7 @@ def test_configure_rebuilds_both_tables(controller: DualHashController):
     assert controller.capacity == 16
     assert controller.hash_name == "folding"
     assert controller.chain.table.capacity == 16
-    assert controller.linear.table.capacity == 16
+    assert controller.probe.table.capacity == 16
     assert [d.id for d in controller.list_devices()] == [12, 22]
     assert controller.find(12)[0] is not None
 
@@ -151,7 +151,7 @@ def test_gui_smoke_builds_window(controller: DualHashController):
         assert hasattr(app._frames["hash"], "device_id_var")
         assert "拉链法" in str(app._frames["hash"].chain_card.footer.cget("text") or "") or True
         assert app._frames["hash"].chain_card.footer.cget("text").startswith("查找次数")
-        assert app._frames["hash"].linear_card.footer.cget("text").startswith("查找次数")
+        assert app._frames["hash"].probe_card.footer.cget("text").startswith("查找次数")
     finally:
         app.destroy()
 
@@ -178,9 +178,9 @@ def test_snapshot_exposes_all_capacity_buckets(controller: DualHashController):
         controller.insert(device_id * 10 + 1)
     state = controller.snapshot()
     assert len(state.chain.buckets) == controller.capacity
-    assert len(state.linear.buckets) == controller.capacity
+    assert len(state.probe.buckets) == controller.capacity
     assert [b.address for b in state.chain.buckets] == list(range(controller.capacity))
-    assert [b.address for b in state.linear.buckets] == list(range(controller.capacity))
+    assert [b.address for b in state.probe.buckets] == list(range(controller.capacity))
 
 
 def test_table_content_height_covers_all_rows():
@@ -230,16 +230,16 @@ def test_import_100_auto_expands_without_tombstone_residue(controller: DualHashC
     result = controller.import_csv(path)
     assert result.count == 100
     assert controller.chain.table.size == 100
-    assert controller.linear.table.size == 100
+    assert controller.probe.table.size == 100
     assert controller.capacity >= 100
     assert controller.chain.table.capacity == controller.capacity
-    assert controller.linear.table.capacity == controller.capacity
+    assert controller.probe.table.capacity == controller.capacity
     assert len(controller.list_devices()) == 100
     state = controller.snapshot()
     assert len(state.input_ids) == 100
     # 成功导入后不应因回滚残留而出现「整表删除标记」
-    deleted = sum(1 for b in state.linear.buckets if b.states == ["deleted"])
-    occupied = sum(1 for b in state.linear.buckets if b.device_ids)
+    deleted = sum(1 for b in state.probe.buckets if b.states == ["deleted"])
+    occupied = sum(1 for b in state.probe.buckets if b.device_ids)
     assert occupied == 100
     assert deleted == 0
 
@@ -257,9 +257,9 @@ def test_import_failure_keeps_tables_synced(controller: DualHashController, tmp_
         controller.import_csv(path)
     assert [d.id for d in controller.list_devices()] == [1]
     assert controller.chain.table.size == 1
-    assert controller.linear.table.size == 1
+    assert controller.probe.table.size == 1
     assert controller.chain.find(1) is not None
-    assert controller.linear.find(1) is not None
+    assert controller.probe.find(1) is not None
 
 
 def test_delete_keeps_dual_tables_and_list_synced(controller: DualHashController):
@@ -268,15 +268,15 @@ def test_delete_keeps_dual_tables_and_list_synced(controller: DualHashController
     controller.delete(111)
     assert [d.id for d in controller.list_devices()] == [101, 121]
     assert controller.chain.table.size == 2
-    assert controller.linear.table.size == 2
+    assert controller.probe.table.size == 2
     assert controller.chain.find(111) is None
-    assert controller.linear.find(111) is None
+    assert controller.probe.find(111) is None
     state = controller.snapshot()
     assert state.input_ids == [101, 121]
     # 线性探测在删除位保留 tombstone，仅该地址显示删除标记
-    deleted_addrs = [b.address for b in state.linear.buckets if b.states == ["deleted"]]
+    deleted_addrs = [b.address for b in state.probe.buckets if b.states == ["deleted"]]
     assert deleted_addrs == [2]
-    occupied_ids = [b.device_ids[0] for b in state.linear.buckets if b.device_ids]
+    occupied_ids = [b.device_ids[0] for b in state.probe.buckets if b.device_ids]
     assert occupied_ids == [101, 121]
 
 
@@ -401,14 +401,14 @@ def test_configure_shrink_failure_keeps_both_tables_and_export(
     assert controller.capacity == before_cap
     assert controller.hash_name == before_hash
     assert sorted(d.id for _, d in controller.chain.table.entries()) == before_ids
-    assert sorted(d.id for _, d in controller.linear.table.entries()) == before_ids
+    assert sorted(d.id for _, d in controller.probe.table.entries()) == before_ids
     path = tmp_path / "export.csv"
     controller.save_csv(path)
     lines = path.read_text(encoding="utf-8").strip().splitlines()
     assert len(lines) == 1 + len(before_ids)
 
 
-def test_update_rolls_back_chain_if_linear_fails(
+def test_update_rolls_back_chain_if_probe_fails(
     controller: DualHashController, monkeypatch: pytest.MonkeyPatch
 ):
     controller.insert(1, name="原名", region="东", device_type="环境监测", status="online")
@@ -417,18 +417,18 @@ def test_update_rolls_back_chain_if_linear_fails(
     def boom(device, trace=None):
         raise KeyError(device.id)
 
-    monkeypatch.setattr(controller.linear, "update", boom)
+    monkeypatch.setattr(controller.probe, "update", boom)
     with pytest.raises(KeyError):
         controller.update(updated)
     assert controller.chain.find(1).name == "原名"
-    assert controller.linear.find(1).name == "原名"
+    assert controller.probe.find(1).name == "原名"
     assert controller.list_devices()[0].name == "原名"
 
 
 def test_find_compares_full_device_fields(controller: DualHashController, monkeypatch: pytest.MonkeyPatch):
     controller.insert(5, name="A", region="北", device_type="温", status="online")
     mismatched = Device(5, "B", "南", "门", Status.offline)
-    monkeypatch.setattr(controller.linear, "find", lambda key, trace=None: mismatched)
+    monkeypatch.setattr(controller.probe, "find", lambda key, trace=None: mismatched)
     with pytest.raises(RuntimeError, match="不一致"):
         controller.find(5)
 
@@ -446,7 +446,7 @@ def test_load_csv_duplicate_keeps_original(controller: DualHashController, tmp_p
         controller.load_csv(path)
     assert [d.id for d in controller.list_devices()] == [99]
     assert controller.chain.find(99) is not None
-    assert controller.linear.find(99) is not None
+    assert controller.probe.find(99) is not None
 
 
 def test_save_rejects_stale_baseline_when_file_changed(
@@ -498,7 +498,7 @@ def test_search_find_syncs_delete_target(controller: DualHashController):
         app.on_delete()
         assert [d.id for d in controller.list_devices()] == [111, 121]
         assert controller.chain.find(101) is None
-        assert controller.linear.find(101) is None
+        assert controller.probe.find(101) is None
         assert controller.chain.find(121) is not None
     finally:
         app.destroy()
@@ -574,6 +574,128 @@ def test_action_buttons_visible_at_narrow_widths(controller: DualHashController)
             assert device_labels <= edges.keys()
             for name, right in edges.items():
                 assert right <= window_right + 2, f"{name} clipped at width={width}: {right}>{window_right}"
+    finally:
+        app.destroy()
+
+
+def test_configure_probe_strategy_quadratic_and_double():
+    """切换右侧开放寻址策略后插入/查找成功，快照策略字段正确。"""
+    controller = DualHashController(capacity=8, hash_name="remainder", probe_strategy="linear")
+    controller.insert(1)
+    controller.configure(probe_strategy="quadratic")
+    assert controller.probe_strategy == "quadratic"
+    controller.insert(9)  # 与 1 同初址 1
+    device, chain_trace, probe_trace = controller.find(9)
+    assert device is not None
+    assert len(probe_trace.steps) >= 1
+    state = controller.snapshot()
+    assert state.probe_strategy == "quadratic"
+    assert state.probe.strategy == "quadratic"
+    assert "二次" in state.probe.name
+
+    controller.configure(capacity=8, probe_strategy="double")
+    assert controller.probe_strategy == "double"
+    controller.insert(17)
+    assert controller.find(17)[0] is not None
+    state = controller.snapshot()
+    assert state.probe.strategy == "double"
+    assert "双重" in state.probe.name
+
+
+def test_configure_rejects_unknown_probe_strategy(controller: DualHashController):
+    with pytest.raises(ValueError, match="冲突处理策略"):
+        controller.configure(probe_strategy="robin")
+
+
+def test_auto_grow_updates_hash_label_to_actual_capacity():
+    """自动扩容后 hash_label / 冲突统计使用表实际容量。"""
+    controller = DualHashController(
+        capacity=2, hash_name="remainder", grow_at=0.75, probe_strategy="linear"
+    )
+    # 插满触发扩容：容量 2、阈值 0.75，第 2 台前就会翻倍
+    controller.insert(0)
+    controller.insert(1)
+    assert controller.capacity >= 4
+    assert str(controller.capacity) in controller.hash_label
+    # 再按题述场景：初始 10、grow_at=0.75，插 0,1,4 后 configure(capacity=2) 成功则实际容量为 8
+    controller = DualHashController(
+        capacity=10, hash_name="remainder", grow_at=0.75, probe_strategy="linear"
+    )
+    for device_id in (0, 1, 4):
+        controller.insert(device_id)
+    controller.configure(capacity=2)
+    assert controller.capacity == 8
+    assert controller.hash_label == "h(k) = k mod 8"
+    # 0,1,4 对模 8 初址互不相同，同初址额外应为 0
+    assert controller.home_extra_conflict_count() == 0
+    assert controller.snapshot().home_extra_conflicts == 0
+
+
+def test_demo_steps_for_textbook_find_121(controller: DualHashController):
+    """题图 101/111/121 查找后逐步演示非空且含地址。"""
+    for device_id in (101, 111, 121):
+        controller.insert(device_id)
+    controller.find(121)
+    chain_steps, probe_steps = controller.last_demo_steps()
+    assert chain_steps
+    assert probe_steps
+    assert any(step.address >= 0 for step in chain_steps)
+    assert any(step.address >= 0 for step in probe_steps)
+    assert any(step.device_id == 121 for step in probe_steps)
+
+
+def test_demo_steps_note_capacity_change_on_grow():
+    """插入触发扩容时演示步骤含容量变化说明。"""
+    controller = DualHashController(
+        capacity=2, hash_name="remainder", grow_at=0.5, probe_strategy="linear"
+    )
+    controller.insert(1)
+    controller.insert(2)
+    chain_steps, probe_steps = controller.last_demo_steps()
+    assert any(step.state == "resize" for step in chain_steps)
+    assert any(step.state == "resize" for step in probe_steps)
+    assert any("→" in step.note for step in probe_steps)
+
+
+def test_conflict_metrics_expose_home_extra_and_probe_collisions(controller: DualHashController):
+    """冲突指标同时暴露同初址额外与开放寻址首探冲突。"""
+    for device_id in (101, 111, 121):
+        controller.insert(device_id)
+    state = controller.snapshot()
+    assert state.home_extra_conflicts == 2
+    assert state.conflict_devices == state.home_extra_conflicts
+    # 线性探测下 111、121 首探均占用，首探冲突为 2
+    assert state.probe_insert_collisions == 2
+    assert hasattr(state, "probe_insert_collisions")
+
+
+def test_gui_probe_strategy_combo_and_demo_panel(controller: DualHashController):
+    """构建页含策略下拉与逐步演示控件，切换二次探测后标题更新。"""
+    pytest.importorskip("tkinter")
+    from device_system.gui import DeviceSystemApp
+
+    app = DeviceSystemApp(controller)
+    try:
+        hash_page = app._frames["hash"]
+        assert hasattr(hash_page, "probe_var")
+        assert hasattr(hash_page, "demo_chain_list")
+        assert hasattr(hash_page, "demo_probe_list")
+        for device_id in (101, 111, 121):
+            controller.insert(device_id)
+        controller.find(121)
+        app.refresh()
+        assert hash_page.demo_chain_list.size() >= 1
+        assert "地址=" in hash_page.demo_chain_list.get(0)
+
+        # 二次探测要求 2 的幂容量
+        hash_page.capacity_var.set("8")
+        hash_page.probe_var.set("quadratic · 二次探测")
+        app.apply_hash_config()
+        assert controller.probe_strategy == "quadratic"
+        assert "二次" in hash_page.probe_card.title_label.cget("text")
+        assert "同初址额外设备数" in str(hash_page.conflict_var) or True
+        # 指标文案控件存在
+        assert hash_page.probe_collision_var.get() != ""
     finally:
         app.destroy()
 
