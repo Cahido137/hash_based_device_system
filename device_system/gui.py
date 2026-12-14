@@ -14,6 +14,7 @@ from .gui_controller import (
     STATUS_LABELS,
     ComparisonState,
     DemoStep,
+    StrategySnapshot,
     DualHashController,
     PROBE_LABELS,
     PROBE_STRATEGIES,
@@ -118,6 +119,8 @@ class HashBuildView(ttk.Frame):
         self._demo_steps: tuple[list[DemoStep], list[DemoStep]] = ([], [])
         self._demo_index = 0
         self._demo_timer: str | None = None
+        self._state: ComparisonState | None = None
+        self._before_insert: ComparisonState | None = None
         self.scroll = ScrollableFrame(self)
         self.scroll.pack(fill="both", expand=True)
         self._build()
@@ -173,7 +176,6 @@ class HashBuildView(ttk.Frame):
             ("删除", "Outline.TButton", self.app.on_delete),
             ("批量导入", "Outline.TButton", self.app.on_import),
             ("应用配置", "Outline.TButton", self.app.apply_hash_config),
-            ("查看动画", "Outline.TButton", self.show_demo),
         )
         for index, (label, style_name, command) in enumerate(buttons):
             ttk.Button(btn_row, text=label, style=style_name, command=command).grid(
@@ -190,7 +192,24 @@ class HashBuildView(ttk.Frame):
         self.input_label = ttk.Label(root, text="输入数据：", style="Muted.TLabel")
         self.input_label.pack(anchor="w", padx=24, pady=(0, 8))
 
-        mid = ttk.Frame(root, style="Content.TFrame")
+        self.demo_controls = ttk.Frame(root, style="Card.TFrame", padding=(8, 4))
+        self.demo_controls.pack(fill="x", padx=16, pady=(0, 4))
+        self.demo_progress = tk.StringVar()
+        ttk.Label(self.demo_controls, textvariable=self.demo_progress, style="FieldLabel.TLabel").pack(
+            side="left", padx=(0, 8)
+        )
+        self.demo_reset = ttk.Button(self.demo_controls, text="回到开头", command=lambda: self.seek_demo(0))
+        self.demo_previous = ttk.Button(
+            self.demo_controls, text="上一步", command=lambda: self.seek_demo(self._demo_index - 1)
+        )
+        self.demo_play = ttk.Button(self.demo_controls, text="播放", command=self.toggle_demo)
+        self.demo_next = ttk.Button(
+            self.demo_controls, text="下一步", command=lambda: self.seek_demo(self._demo_index + 1)
+        )
+        for button in (self.demo_reset, self.demo_previous, self.demo_play, self.demo_next):
+            button.pack(side="left", padx=(0, 4))
+
+        self.tables = mid = ttk.Frame(root, style="Content.TFrame")
         mid.pack(fill="x", padx=16, pady=4)
         mid.columnconfigure(0, weight=1, uniform="tables")
         mid.columnconfigure(1, weight=1, uniform="tables")
@@ -249,56 +268,6 @@ class HashBuildView(ttk.Frame):
             style="Muted.TLabel",
         ).pack(anchor="w", pady=(12, 0))
 
-        self.demo_panel = ttk.Frame(root, style="Card.TFrame", padding=12)
-        self.demo_panel.pack(fill="x", padx=16, pady=(0, 16))
-        demo_head = ttk.Frame(self.demo_panel, style="Card.TFrame")
-        demo_head.pack(fill="x")
-        ttk.Label(demo_head, text="操作动画", style="CardTitle.TLabel").pack(side="left")
-        self.demo_progress = tk.StringVar()
-        ttk.Label(demo_head, textvariable=self.demo_progress, style="FieldLabel.TLabel").pack(
-            side="left", padx=12
-        )
-
-        controls = ttk.Frame(self.demo_panel, style="Card.TFrame")
-        controls.pack(fill="x", pady=(8, 0))
-        self.demo_reset = ttk.Button(controls, text="回到开头", command=lambda: self.seek_demo(0))
-        self.demo_previous = ttk.Button(
-            controls, text="上一步", command=lambda: self.seek_demo(self._demo_index - 1)
-        )
-        self.demo_play = ttk.Button(controls, text="播放", command=self.toggle_demo)
-        self.demo_next = ttk.Button(
-            controls, text="下一步", command=lambda: self.seek_demo(self._demo_index + 1)
-        )
-        for button in (self.demo_reset, self.demo_previous, self.demo_play, self.demo_next):
-            button.pack(side="left", padx=(0, 4))
-
-        demo_body = ttk.Frame(self.demo_panel, style="Card.TFrame")
-        demo_body.pack(fill="both", expand=True, pady=(8, 0))
-        for column in range(2):
-            demo_body.columnconfigure(column, weight=1, uniform="demo")
-        ttk.Label(demo_body, text="拉链法", style="FieldLabel.TLabel").grid(row=0, column=0, sticky="w")
-        self.demo_probe_title = ttk.Label(demo_body, text="开放寻址", style="FieldLabel.TLabel")
-        self.demo_probe_title.grid(row=0, column=1, sticky="w")
-
-        self.demo_cards = []
-        self.demo_paths = []
-        step_lists = []
-        for column in range(2):
-            card = tk.Label(demo_body, height=3, width=1, anchor="w", justify="left",
-                            padx=10, bg=COLOR_BG, fg=COLOR_TEXT)
-            card.grid(row=1, column=column, sticky="ew", padx=4, pady=(4, 8))
-            card.bind("<Configure>", lambda event: event.widget.configure(wraplength=max(1, event.width - 20)))
-            self.demo_cards.append(card)
-            path = tk.Canvas(demo_body, height=44, width=1, highlightthickness=0, bg=COLOR_CARD)
-            path.grid(row=2, column=column, sticky="ew", padx=4, pady=(0, 4))
-            path.bind("<Configure>", lambda event, side=column: self._render_demo_path(side))
-            self.demo_paths.append(path)
-            steps = tk.Listbox(demo_body, height=5, width=1, activestyle="none", exportselection=False)
-            steps.grid(row=3, column=column, sticky="nsew", padx=4)
-            steps.bind("<<ListboxSelect>>", self._select_demo_step)
-            step_lists.append(steps)
-        self.demo_chain_list, self.demo_probe_list = step_lists
-
     def _metric(self, parent, title: str, variable: tk.StringVar, color: str) -> ttk.Frame:
         box = ttk.Frame(parent, style="Card.TFrame")
         ttk.Label(box, text=title, style="FieldLabel.TLabel").pack(anchor="w")
@@ -321,77 +290,37 @@ class HashBuildView(ttk.Frame):
         ids = "、".join(str(i) for i in state.input_ids) if state.input_ids else "（空）"
         self.input_label.configure(text=f"输入数据：{ids}")
 
-    def show_demo(self) -> None:
+    def _reveal_tables(self) -> None:
         self.update_idletasks()
-        canvas = self.scroll.canvas
-        bounds = canvas.bbox("all")
-        if bounds:
-            canvas.yview_moveto(self.demo_panel.winfo_y() / max(1, bounds[3] - bounds[1]))
+        reveal_canvas_range(
+            self.scroll.canvas, "y", self.demo_controls.winfo_y(),
+            self.tables.winfo_y() + self.tables.winfo_height(),
+        )
 
-    @staticmethod
-    def _format_demo_step(step: DemoStep) -> str:
-        address = f"  地址={step.address}" if step.address >= 0 else ""
-        note = f" · {step.note}" if step.note else ""
-        return f"设备 {step.device_id}  容量={step.capacity}{address}  {step.action}{note}"
-
-    def refresh_demo_steps(self) -> None:
+    def _load_demo(self, state: ComparisonState) -> None:
         steps = self.app.controller.last_demo_steps()
-        self.demo_probe_title.configure(text=self.app.controller.probe_label)
         previous = self._demo_steps[0]
-        if (steps[0][0] if steps[0] else None) is not (previous[0] if previous else None):
+        first = steps[0][0] if steps[0] else None
+        if first is not (previous[0] if previous else None):
             self.pause_demo()
             self._demo_steps = steps
             self._demo_index = 0
-            for history, side in zip((self.demo_chain_list, self.demo_probe_list), steps):
-                history.delete(0, "end")
-                if side:
-                    history.insert("end", *(self._format_demo_step(step) for step in side))
-        self._render_demo_frame()
-
-    @staticmethod
-    def _demo_color(step: DemoStep) -> str:
-        if step.action == "命中":
-            return COLOR_GREEN_SOFT
-        return {
-            "hash": "#E5EFFB", "occupied": "#FFF3E0", "deleted": "#ECEFF1",
-            "resize": "#EEE8FA", "migrate": "#EEE8FA", "inserted": COLOR_GREEN_SOFT, "miss": "#FCE8E6",
-        }.get(step.state, COLOR_BG)
-
-    def _render_demo_path(self, side: int) -> None:
-        canvas = self.demo_paths[side]
-        canvas.delete("all")
-        steps = self._demo_steps[side]
-        end = min(self._demo_index, len(steps) - 1)
-        cell_width = (canvas.winfo_width() - 36) / 3
-        if end < 0 or cell_width < 24:
-            return
-        labels = {
-            "hash": "初始地址", "occupied": "比较", "empty": "空地址", "deleted": "删除标记",
-            "resize": "扩容", "migrate": "迁移", "inserted": "写入", "miss": "未命中",
-        }
-        for column, step_index in enumerate(range(max(0, end - 2), end + 1)):
-            step = steps[step_index]
-            x = 2 + column * (cell_width + 16)
-            if column:
-                canvas.create_line(x - 14, 22, x - 3, 22, arrow="last", fill=COLOR_MUTED)
-            active = step_index == end
-            canvas.create_rectangle(
-                x, 3, x + cell_width, 41, fill=self._demo_color(step),
-                outline=COLOR_PRIMARY_BTN if active else COLOR_BORDER,
-                width=2 if active else 1, tags=("current",) if active else (),
+            before = self._state
+            self._before_insert = (
+                before if first and first.op == "insert" and before and
+                before.capacity == first.capacity and state.input_ids == [*before.input_ids, first.device_id]
+                else None
             )
-            title = "命中" if step.action == "命中" else labels[step.state]
-            value = str(step.address) if step.address >= 0 else str(step.capacity)
-            canvas.create_text(x + cell_width / 2, 22, text=f"{title}\n{value}", justify="center")
+        self._state = state
 
-    def _render_demo_frame(self) -> None:
+    def _render_demo_frame(self, *, follow: bool = False) -> None:
         index = self._demo_index
         total = max(map(len, self._demo_steps))
         if total:
             operation = "查找" if self._demo_steps[0][0].op == "find" else "插入"
-            self.demo_progress.set(f"{operation} · 第 {index + 1} / {total} 步")
+            self.demo_progress.set(f"{operation} · {index + 1} / {total} 步")
         else:
-            self.demo_progress.set("查找或插入设备后可播放")
+            self.demo_progress.set("查找或插入后自动演示")
         advanced = "normal" if index < total - 1 else "disabled"
         previous = "normal" if index > 0 else "disabled"
         self.demo_previous.configure(state=previous)
@@ -402,36 +331,30 @@ class HashBuildView(ttk.Frame):
             text="暂停" if self._demo_timer is not None else "播放",
         )
 
-        for side, (card, history, steps) in enumerate(zip(
-            self.demo_cards, (self.demo_chain_list, self.demo_probe_list), self._demo_steps
-        )):
-            self._render_demo_path(side)
-            history.selection_clear(0, "end")
-            if not steps:
-                card.configure(text="等待操作", bg=COLOR_BG)
-                continue
-            current = min(index, len(steps) - 1)
-            step = steps[current]
-            history.selection_set(current)
-            history.see(current)
-            done = "已完成  ·  " if index >= len(steps) else ""
-            detail = f"设备 {step.device_id} · 容量 {step.capacity}"
-            if step.address >= 0:
-                detail += f" · 地址 {step.address}"
-            if step.note:
-                detail += f" · {step.note}"
-            card.configure(text=f"{done}{step.action}\n{detail}", bg=self._demo_color(step))
+        for side, (card, steps) in enumerate(zip((self.chain_card, self.probe_card), self._demo_steps)):
+            snapshot = self._state.chain if side == 0 else self._state.probe
+            step = steps[min(index, len(steps) - 1)] if steps else None
+            pending = None
+            if step and step.op == "insert" and step.state != "inserted":
+                if self._before_insert and step.state != "resize" and step.capacity == self._before_insert.capacity:
+                    snapshot = self._before_insert.chain if side == 0 else self._before_insert.probe
+                else:
+                    pending = steps[0].device_id
+            card.render(snapshot, animate=step is not None)
+            card.show_step(step, pending=pending, follow=follow)
 
-    def _select_demo_step(self, event) -> None:
-        selection = event.widget.curselection()
-        if selection:
-            self.seek_demo(selection[0])
+    def start_demo(self) -> None:
+        """从首帧开始自动播放当前操作。"""
+        self.seek_demo(0)
+        self.toggle_demo()
 
     def seek_demo(self, index: int) -> None:
         self.pause_demo()
         total = max(map(len, self._demo_steps))
         self._demo_index = min(max(0, index), max(0, total - 1))
-        self._render_demo_frame()
+        if total:
+            self._reveal_tables()
+        self._render_demo_frame(follow=True)
 
     def toggle_demo(self) -> None:
         if self._demo_timer is not None:
@@ -443,15 +366,16 @@ class HashBuildView(ttk.Frame):
             return
         if self._demo_index == total - 1:
             self._demo_index = 0
+        self._reveal_tables()
         self._demo_timer = self.after(650, self._advance_demo)
-        self._render_demo_frame()
+        self._render_demo_frame(follow=True)
 
     def _advance_demo(self) -> None:
         self._demo_timer = None
         self._demo_index += 1
         if self._demo_index < max(map(len, self._demo_steps)) - 1:
             self._demo_timer = self.after(650, self._advance_demo)
-        self._render_demo_frame()
+        self._render_demo_frame(follow=True)
 
     def pause_demo(self) -> None:
         if self._demo_timer is not None:
@@ -466,8 +390,6 @@ class HashBuildView(ttk.Frame):
         self.sync_controls(state)
         self.chain_card.set_title("拉链法")
         self.probe_card.set_title(state.probe.name)
-        self.chain_card.render(state.chain)
-        self.probe_card.render(state.probe)
         for item in self.result_tree.get_children():
             self.result_tree.delete(item)
         if state.last_result is not None:
@@ -489,7 +411,8 @@ class HashBuildView(ttk.Frame):
             self.success_var.set("未找到设备")
         else:
             self.success_var.set("等待检索")
-        self.refresh_demo_steps()
+        self._load_demo(state)
+        self._render_demo_frame()
         self.scroll.update_scrollregion()
 
 
@@ -517,14 +440,38 @@ def table_row_top(index: int) -> int:
     return TABLE_START_Y + index * TABLE_ROW_HEIGHT
 
 
+def reveal_canvas_range(canvas: tk.Canvas, axis: str, start: float, end: float) -> None:
+    """滚动最少的距离，让给定内容进入视口。"""
+    left, top, right, bottom = map(float, canvas.tk.splitlist(canvas.cget("scrollregion")))
+    origin, extent, viewport, offset = (
+        (top, bottom - top, canvas.winfo_height(), canvas.canvasy(0)) if axis == "y"
+        else (left, right - left, canvas.winfo_width(), canvas.canvasx(0))
+    )
+    if extent <= viewport:
+        return
+    if start < offset or end - start > viewport:
+        position = start
+    elif end > offset + viewport:
+        position = end - viewport
+    else:
+        return
+    getattr(canvas, f"{axis}view_moveto")((position - origin) / extent)
+
+
 class StrategyCard(ttk.Frame):
     """单侧策略可视化卡片。"""
 
     def __init__(self, master, title: str, chain_mode: bool):
         super().__init__(master, style="Card.TFrame", padding=12)
         self.chain_mode = chain_mode
+        self._snapshot: StrategySnapshot | None = None
+        self._animate = False
+        self._pending: str | None = None
         self.title_label = ttk.Label(self, text=title, style="CardTitle.TLabel")
-        self.title_label.pack(anchor="w", pady=(0, 8))
+        self.title_label.pack(anchor="w", pady=(0, 4))
+        self.step_status = tk.Label(self, text=" ", width=1, height=2, anchor="w",
+                                    justify="left", padx=6, bg=COLOR_BG, fg=COLOR_TEXT)
+        self.step_status.pack(fill="x", pady=(0, 6))
 
         body = ttk.Frame(self, style="Card.TFrame")
         body.pack(fill="both", expand=True)
@@ -568,7 +515,12 @@ class StrategyCard(ttk.Frame):
         """更新卡片标题（右侧策略切换时使用）。"""
         self.title_label.configure(text=title)
 
-    def render(self, snapshot) -> None:
+    def render(self, snapshot: StrategySnapshot, *, animate: bool = False) -> None:
+        if self._snapshot is snapshot and self._animate == animate:
+            return
+        self._snapshot = snapshot
+        self._animate = animate
+        self._pending = None
         self.canvas.delete("all")
         viewport_w = max(self.canvas.winfo_width(), 320)
         self.canvas.create_text(
@@ -607,11 +559,12 @@ class StrategyCard(ttk.Frame):
                 max_x = max(max_x, x + chip_w + 16)
             else:
                 for offset, device_id in enumerate(bucket.device_ids):
-                    state = bucket.states[offset] if offset < len(bucket.states) else "normal"
-                    chip_w = self._chip(x, y, str(device_id), state)
+                    state = bucket.states[offset] if not animate and offset < len(bucket.states) else "normal"
+                    chip_w = self._chip(x, y, str(device_id), state, (f"device-{device_id}", f"entry-{device_id}"))
                     x += chip_w + 8
                     if self.chain_mode and offset < len(bucket.device_ids) - 1:
-                        self.canvas.create_text(x, y + 12, text="→", fill=COLOR_MUTED, font=("Helvetica", 12))
+                        self.canvas.create_text(x, y + 12, text="→", fill=COLOR_MUTED, font=("Helvetica", 12),
+                                                tags=(f"entry-{bucket.device_ids[offset + 1]}",))
                         x += 16
                 max_x = max(max_x, x + 16)
         content_h = table_content_height(len(snapshot.buckets))
@@ -621,7 +574,48 @@ class StrategyCard(ttk.Frame):
         else:
             self.footer.configure(text=f"查找次数：{snapshot.search_count}")
 
-    def _chip(self, x: int, y: int, text: str, state: str) -> int:
+    def show_step(self, step: DemoStep | None, *, pending: int | None, follow: bool) -> None:
+        canvas = self.canvas
+        canvas.delete("active-step")
+        pending_tag = f"entry-{pending}" if pending is not None else None
+        if pending_tag != self._pending:
+            if self._pending:
+                canvas.itemconfigure(self._pending, state="normal")
+            if pending_tag:
+                canvas.itemconfigure(pending_tag, state="hidden")
+            self._pending = pending_tag
+        if step is None:
+            self.step_status.configure(text=" ", bg=COLOR_BG)
+            return
+
+        color = {
+            "hash": "#235A96", "occupied": "#AF5C00", "deleted": "#68788A",
+            "resize": "#6940A4", "migrate": "#6940A4", "inserted": "#23813A", "miss": "#A4262C",
+        }.get(step.state, COLOR_PRIMARY_BTN)
+        if step.action == "命中":
+            color = "#23813A"
+        detail = f"地址 {step.address}" if step.address >= 0 else ""
+        if step.note:
+            detail = f"{detail} · {step.note}" if detail else step.note
+        self.step_status.configure(text=f"{step.action}\n{detail}", fg=color, bg=COLOR_BG)
+        if step.address < 0:
+            return
+
+        focus_id = step.seen_id if step.state == "occupied" else step.device_id
+        node_step = step.state in ("occupied", "migrate", "inserted")
+        node = canvas.bbox(f"device-{focus_id}") if node_step else None
+        y = table_row_top(step.address)
+        if node:
+            left, top, right, bottom = node
+        else:
+            left, top, right, bottom = 6, y, 114, y + 26
+        canvas.create_rectangle(left - 2, top - 2, right + 2, bottom + 2, outline=color,
+                                width=3, tags=("active-step",))
+        if follow:
+            reveal_canvas_range(canvas, "y", top - 5, bottom + 5)
+            reveal_canvas_range(canvas, "x", max(0, left - 5), right + 8)
+
+    def _chip(self, x: int, y: int, text: str, state: str, tags=()) -> int:
         pad_x = 10
         text_w = 8 * max(len(text), 2)
         w = text_w + pad_x * 2
@@ -634,8 +628,9 @@ class StrategyCard(ttk.Frame):
             fill, outline, fg = "#ECEFF1", COLOR_MUTED, COLOR_MUTED
         else:
             fill, outline, fg = "#FFFFFF", COLOR_BORDER, COLOR_TEXT
-        self.canvas.create_rectangle(x, y, x + w, y + h, fill=fill, outline=outline, width=2)
-        self.canvas.create_text(x + w / 2, y + h / 2, text=text, fill=fg, font=("Helvetica", 11, "bold"))
+        self.canvas.create_rectangle(x, y, x + w, y + h, fill=fill, outline=outline, width=2, tags=tags)
+        self.canvas.create_text(x + w / 2, y + h / 2, text=text, fill=fg,
+                                font=("Helvetica", 11, "bold"), tags=tags)
         return w
 
 
@@ -853,6 +848,7 @@ class SearchView(ttk.Frame):
             self._fill([device] if device else [])
             self.hint.configure(text="命中 1 条" if device else "未找到设备")
             self.app.show_page("hash")
+            self.app.start_hash_demo()
         except Exception as error:
             messagebox.showerror("查找失败", str(error), parent=self)
 
@@ -1190,11 +1186,15 @@ class DeviceSystemApp(tk.Tk):
         except Exception as error:
             messagebox.showerror("配置失败", str(error), parent=self)
 
+    def start_hash_demo(self) -> None:
+        self._frames["hash"].start_demo()
+
     def on_find(self) -> None:
         try:
             device_id = self._parse_device_id()
             self.controller.find(device_id)
             self.refresh()
+            self.start_hash_demo()
         except Exception as error:
             messagebox.showerror("查找失败", str(error), parent=self)
 
@@ -1203,6 +1203,7 @@ class DeviceSystemApp(tk.Tk):
             device_id = self._parse_device_id()
             self.controller.insert(device_id)
             self.refresh()
+            self.start_hash_demo()
         except Exception as error:
             messagebox.showerror("插入失败", str(error), parent=self)
 

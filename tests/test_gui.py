@@ -669,8 +669,8 @@ def test_conflict_metrics_expose_home_extra_and_probe_collisions(controller: Dua
     assert hasattr(state, "probe_insert_collisions")
 
 
-def test_gui_probe_strategy_combo_and_demo_panel(controller: DualHashController):
-    """构建页含策略下拉与逐步演示控件，切换二次探测后标题更新。"""
+def test_gui_probe_strategy_combo_and_inline_demo(controller: DualHashController):
+    """动画直接呈现在双表画布，切换二次探测后标题更新。"""
     pytest.importorskip("tkinter")
     from device_system.gui import DeviceSystemApp
 
@@ -678,14 +678,13 @@ def test_gui_probe_strategy_combo_and_demo_panel(controller: DualHashController)
     try:
         hash_page = app._frames["hash"]
         assert hasattr(hash_page, "probe_var")
-        assert hasattr(hash_page, "demo_chain_list")
-        assert hasattr(hash_page, "demo_probe_list")
         for device_id in (101, 111, 121):
             controller.insert(device_id)
         controller.find(121)
         app.refresh()
-        assert hash_page.demo_chain_list.size() >= 1
-        assert "地址=" in hash_page.demo_chain_list.get(0)
+        for card in (hash_page.chain_card, hash_page.probe_card):
+            assert "计算初始地址" in card.step_status.cget("text")
+            assert card.canvas.find_withtag("active-step")
 
         # 二次探测要求 2 的幂容量
         hash_page.capacity_var.set("8")
@@ -727,50 +726,89 @@ def test_demo_uses_actual_capacity_and_reuses_first_deleted_slot():
     assert all(side[-1].state == "miss" for side in fixed.last_demo_steps())
 
 
-def test_demo_controls_advance_and_cancel_without_mutating_tables(controller, monkeypatch):
+def test_find_autoplays_inside_both_tables_and_follows_active_node(monkeypatch):
     pytest.importorskip("tkinter")
     from device_system.gui import DeviceSystemApp
 
+    controller = DualHashController(capacity=40)
+    ids = [30 + 40 * i for i in range(13)]
+    for key in ids:
+        controller.insert(key)
     app = DeviceSystemApp(controller)
     try:
+        app.geometry("980x640")
+        app.update()
         page = app._frames["hash"]
-        for key in (101, 111, 121):
-            controller.insert(key)
-        controller.find(121)
-        app.refresh()
-        before = controller.list_devices()
-        assert page.demo_chain_list.curselection() == (0,)
-        page.demo_next.invoke()
-        assert "已有设备 101" in page.demo_cards[0].cget("text")
-        page.demo_previous.invoke()
-        assert "计算初始地址" in page.demo_cards[0].cget("text")
-
+        cards = (page.chain_card, page.probe_card)
         scheduled = {}
+        tokens = iter(range(100))
+
         def schedule(_delay, callback):
-            token = str(len(scheduled))
+            token = str(next(tokens))
             scheduled[token] = callback
             return token
 
         monkeypatch.setattr(page, "after", schedule)
         monkeypatch.setattr(page, "after_cancel", scheduled.pop)
-        page.demo_play.invoke()
+        page.device_id_var.set(str(ids[-1]))
+        app.on_find()
         assert page.demo_play.cget("text") == "暂停"
+        assert page.scroll.canvas.yview()[0] > 0
+        assert all(card.canvas.yview()[0] > 0 for card in cards)
+        assert "计算初始地址" in cards[0].step_status.cget("text")
+
         scheduled.pop(page._demo_timer)()
-        assert page.demo_probe_list.curselection() == (1,)
+        assert f"已有设备 {ids[0]}" in cards[0].step_status.cget("text")
         page.demo_play.invoke()
         assert not scheduled
+        page.demo_play.invoke()
+        while scheduled:
+            scheduled.pop(page._demo_timer)()
+        for card in cards:
+            assert "命中" in card.step_status.cget("text")
+            left, top, right, bottom = card.canvas.bbox("active-step")
+            assert card.canvas.canvasx(0) <= left < right <= card.canvas.canvasx(card.canvas.winfo_width())
+            assert card.canvas.canvasy(0) <= top < bottom <= card.canvas.canvasy(card.canvas.winfo_height())
+        assert cards[0].canvas.xview()[0] > 0
+        assert "地址 30" in cards[0].step_status.cget("text")
+        assert "地址 2" in cards[1].step_status.cget("text")
+        assert [device.id for device in controller.list_devices()] == ids
+
         page.demo_play.invoke()
         app.show_page("devices")
         assert not scheduled
-        app.show_page("hash")
-        assert page.demo_chain_list.curselection() == (1,)
-        page.demo_reset.invoke()
-        assert page.demo_chain_list.curselection() == (0,)
-        assert controller.list_devices() == before
-        page.demo_play.invoke()
-        controller.find(111)
-        app.refresh()
-        assert not scheduled and "设备 111" in page.demo_cards[0].cget("text")
+        app.show_page("search")
+        search = app._frames["search"]
+        search.id_var.set(str(ids[0]))
+        search._find_id()
+        assert app._page == "hash" and scheduled
+    finally:
+        app.destroy()
+
+
+def test_insert_replay_switches_canvas_capacity_after_resize():
+    pytest.importorskip("tkinter")
+    from device_system.gui import DeviceSystemApp, table_content_height
+
+    controller = DualHashController(capacity=4, grow_at=0.75)
+    controller.insert(0)
+    controller.insert(4)
+    app = DeviceSystemApp(controller)
+    try:
+        page = app._frames["hash"]
+        page.device_id_var.set("8")
+        app.on_insert()
+        card = page.probe_card
+        canvas = card.canvas
+        assert float(canvas.cget("scrollregion").split()[-1]) == table_content_height(4)
+        resize = next(i for i, step in enumerate(controller.last_demo_steps()[1]) if step.state == "resize")
+        page.seek_demo(resize)
+        assert "4 → 8" in card.step_status.cget("text")
+        assert float(canvas.cget("scrollregion").split()[-1]) == table_content_height(8)
+        assert canvas.itemcget("device-8", "state") == "hidden"
+        page.seek_demo(999)
+        assert canvas.itemcget("device-8", "state") == "normal"
+        assert canvas.find_withtag("active-step")
     finally:
         app.destroy()
 

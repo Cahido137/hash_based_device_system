@@ -69,6 +69,7 @@ class DemoStep:
     state: str
     action: str
     note: str = ""
+    seen_id: int | None = None
 
 
 @dataclass(slots=True)
@@ -620,7 +621,7 @@ class DualHashController:
                     action = "遇到删除标记，继续探测"
                 else:
                     action = "空地址"
-                steps.append(DemoStep(op, device_id, strategy, capacity, address, state, action, note))
+                steps.append(DemoStep(op, device_id, strategy, capacity, address, state, action, note, seen_id))
 
         visits = trace.steps
         if trace.resize_step is not None:
